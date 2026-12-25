@@ -9,7 +9,6 @@ use eframe::egui::{
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub bg: Color32,
-    pub sidebar: Color32,
     pub card: Color32,
     pub card_border: Color32,
     pub raised: Color32,
@@ -29,7 +28,6 @@ pub const ORANGE_DARK: Color32 = Color32::from_rgb(0xc2, 0x41, 0x0c);
 
 pub const DARK: Palette = Palette {
     bg: Color32::from_rgb(0x13, 0x15, 0x19),
-    sidebar: Color32::from_rgb(0x0d, 0x0f, 0x12),
     card: Color32::from_rgb(0x1c, 0x1f, 0x25),
     card_border: Color32::from_rgb(0x2c, 0x31, 0x39),
     raised: Color32::from_rgb(0x27, 0x2b, 0x33),
@@ -46,7 +44,6 @@ pub const DARK: Palette = Palette {
 
 pub const LIGHT: Palette = Palette {
     bg: Color32::from_rgb(0xf4, 0xf5, 0xf7),
-    sidebar: Color32::from_rgb(0xff, 0xff, 0xff),
     card: Color32::from_rgb(0xff, 0xff, 0xff),
     card_border: Color32::from_rgb(0xe1, 0xe4, 0xe8),
     raised: Color32::from_rgb(0xec, 0xee, 0xf2),
