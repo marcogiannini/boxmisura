@@ -46,5 +46,5 @@ def flat(path):
 
 
 with open("src/icons.rs", "w") as f:
-    f.write("//! Icone dei menu, su griglia 24x24, uguali a quelle dell'app Android. Create da `tools/icone_menu.py`.\n\npub type Icon = &'static [&'static [[f32; 2]]];\n\n")
+    f.write("//! Icone dei menu, su griglia 24x24, uguali a quelle dell'app Android. Create da `tools/icone_menu.py`.\n#![allow(clippy::approx_constant)]\n\npub type Icon = &'static [&'static [[f32; 2]]];\n\n")
     f.write("".join(f"#[rustfmt::skip]\npub const {n.upper()}: Icon = &[{', '.join('&[' + ', '.join(f'[{x:.2f}, {y:.2f}]' for x, y in l) + ']' for l in flat(I[n]))}];\n" for n in USED))

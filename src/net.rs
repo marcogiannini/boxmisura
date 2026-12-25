@@ -202,9 +202,9 @@ fn window(x: &[f32], h: usize, w: usize, k: &[f32], stride: usize, out: &mut [f3
                     *d += a * s[0] + b * s[1] + c * s[2];
                 }
             } else {
-                for i in 1..last {
+                for (i, d) in d.iter_mut().enumerate().take(last).skip(1) {
                     let p = i * stride;
-                    d[i] += a * s[p - 1] + b * s[p] + c * s[p + 1];
+                    *d += a * s[p - 1] + b * s[p] + c * s[p + 1];
                 }
             }
             if last < ow && last > 0 {

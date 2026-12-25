@@ -12,10 +12,15 @@ static MODEL: &[u8] = include_bytes!("../assets/riconoscimento.bin");
 /// Sotto questo punteggio le proposte sono quasi sempre sbagliate.
 pub const MIN_SCORE: f64 = 0.15;
 /// Soglia iniziale: il miglior compromesso sulle facciate di prova.
-pub const DEFAULT_SCORE: f64 = 0.35;
+pub const DEFAULT_SCORE: f64 = 0.42;
 pub const MAX_SCORE: f64 = 0.75;
 const AREA: f64 = 768.0 * 640.0;
 const MAX_SIDE: f64 = 1280.0;
+/// Lato dell'immagine su cui si rifiniscono i bordi.
+const FINE: u32 = 1024;
+/// Altezza minima di una porta e distanza massima dalla base della facciata, in metri.
+const DOOR_HEIGHT: f64 = 1.8;
+const GROUND: f64 = 0.35;
 const KINDS: [Kind; 3] = [Kind::Window, Kind::Door, Kind::Balcony];
 const MEAN: [f64; 3] = [0.485, 0.456, 0.406];
 const STD: [f64; 3] = [0.229, 0.224, 0.225];
@@ -61,7 +66,7 @@ pub fn side(w: f64, h: f64) -> u32 {
 }
 
 /// Riduce la foto raddrizzata facendo la media dei pixel, come nelle immagini usate per l'addestramento.
-fn input(img: &RgbaImage, side: u32) -> (Maps, f64) {
+fn input(img: &RgbaImage, side: u32) -> (Maps, f64, [usize; 2]) {
     let (iw, ih) = (img.width() as usize, img.height() as usize);
     let k = (side as f64 / iw.max(ih) as f64).min(1.0);
     let size = |v: usize| ((v as f64 * k).round() as usize).max(32);
@@ -95,7 +100,7 @@ fn input(img: &RgbaImage, side: u32) -> (Maps, f64) {
             }
         }
     }
-    (m, k)
+    (m, k, [w, h])
 }
 
 fn iou(a: &[f64; 4], b: &[f64; 4]) -> f64 {
@@ -133,21 +138,104 @@ fn decode(classes: &Maps, sides: &Maps) -> Vec<Hit> {
     keep
 }
 
+/// Porta ogni lato sullo spigolo più netto lì vicino: la rete da sola è meno precisa sui bordi.
+/// `m` è l'immagine più dettagliata (solo la parte `size` è foto), `b` è nelle sue coordinate.
+fn snap(m: &Maps, size: [usize; 2], b: &mut [f64; 4]) {
+    const BLUR: [f64; 5] = [0.022, 0.2285, 0.499, 0.2285, 0.022];
+    let n = m.h * m.w;
+    let wh = [b[2] - b[0], b[3] - b[1]];
+    let old = *b;
+    for s in 0..4 {
+        // Lungo `ax` si sposta il lato, lungo `al` si fa la media.
+        let (ax, al) = (s % 2, 1 - s % 2);
+        let (len, c) = (wh[ax], old[s]);
+        let r = (0.09 * len).max(2.0);
+        let lo = ((c - r).floor().max(1.0)) as usize;
+        let hi = ((c + r).ceil().min(size[ax] as f64 - 1.0)).max(0.0) as usize;
+        let a = (old[al] + 0.12 * wh[al]).max(0.0) as usize;
+        let z = ((old[al + 2] - 0.12 * wh[al]).max(0.0) as usize + 1).min(size[al]);
+        if hi < lo + 3 || z < a + 4 {
+            continue;
+        }
+        // Colore medio di ogni riga di pixel parallela al lato.
+        let mean = |i: i64, ch: usize| {
+            let i = i.clamp(0, size[ax] as i64 - 1) as usize;
+            let sum: f64 = (a..z).map(|j| m.v[ch * n + if ax == 0 { j * m.w + i } else { i * m.w + j }] as f64).sum();
+            sum / (z - a) as f64 * STD[ch] * 255.0
+        };
+        let from = lo as i64 - 3;
+        let raw: Vec<[f64; 3]> = (from..=hi as i64 + 2).map(|i| [0, 1, 2].map(|ch| mean(i, ch))).collect();
+        let smooth = |i: usize| [0, 1, 2].map(|ch| (0..5).map(|k| BLUR[k] * raw[i + k - 2][ch]).sum::<f64>());
+        let step: Vec<f64> = (lo..=hi).map(|i| i - lo + 2).map(|i| smooth(i + 1).iter().zip(smooth(i)).map(|(x, y)| (x - y).abs()).sum()).collect();
+        let score: Vec<f64> = step.iter().enumerate().map(|(i, m)| m * (-((lo + i) as f64 - c).powi(2) / (2.0 * (0.045 * len).powi(2) + 0.5)).exp()).collect();
+        let Some(j) = (0..score.len()).max_by(|x, y| score[*x].total_cmp(&score[*y])) else { continue };
+        if step[j] < 8.0 {
+            continue;
+        }
+        let mut o = 0.0;
+        if j > 0 && j + 1 < score.len() {
+            let q = score[j - 1] - 2.0 * score[j] + score[j + 1];
+            if q < 0.0 {
+                o = (0.5 * (score[j - 1] - score[j + 1]) / q).clamp(-0.5, 0.5);
+            }
+        }
+        b[s] = (lo + j) as f64 + o;
+    }
+}
+
 /// `r` è la foto raddrizzata della zona [`area`].
 pub fn find(r: &Rectified, p: &Project, plane: &Plane) -> Option<Vec<Found>> {
     let net = Net::new(MODEL)?;
-    let (m, k) = input(&r.img, side(r.img.width() as f64, r.img.height() as f64));
+    let (m, k, _) = input(&r.img, side(r.img.width() as f64, r.img.height() as f64));
     let (classes, sides) = net.run(&m);
-    let s = r.mpp / k;
+    // I bordi si rifiniscono su un'immagine più dettagliata.
+    let (fine, kf, size) = input(&r.img, FINE);
+    let s = r.mpp / kf;
     let facades = facades(p, plane);
     let old: Vec<(bool, [f64; 4])> = p.items.iter().filter(|i| i.kind != Kind::Facade && i.shape != ShapeKind::Line).map(|i| (i.kind == Kind::Balcony, bounds(&i.pts.iter().filter_map(|q| plane.to_metric(*q)).collect::<Vec<_>>()))).collect();
     let found = decode(&classes, &sides).into_iter().filter_map(|a| {
-        let b = [r.origin[0] + a.b[0] * s, r.origin[1] + a.b[1] * s, r.origin[0] + a.b[2] * s, r.origin[1] + a.b[3] * s];
+        let mut q = a.b.map(|v| v * kf / k);
+        if a.c != 2 {
+            snap(&fine, size, &mut q);
+        }
+        let b = [r.origin[0] + q[0] * s, r.origin[1] + q[1] * s, r.origin[0] + q[2] * s, r.origin[1] + q[3] * s];
         let c = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
         // Solo sulla facciata, se è disegnata, e mai sopra un elemento già presente.
         let on = facades.is_empty() || facades.iter().any(|f| geom::contains(f, c));
         let free = !old.iter().any(|(bal, o)| *bal == (a.c == 2) && iou(o, &b) > 0.3);
-        (on && free).then_some(Found { kind: KINDS[a.c], score: a.s, lo: [b[0], b[1]], hi: [b[2], b[3]] })
+        // Un'apertura alta come una porta che arriva a terra è una porta, anche se assomiglia a una finestra.
+        let ground = facades.iter().any(|f| geom::contains(f, c) && (bounds(f)[3] - b[3]).abs() < GROUND);
+        let kind = if a.c == 0 && ground && b[3] - b[1] > DOOR_HEIGHT { Kind::Door } else { KINDS[a.c] };
+        (on && free).then_some(Found { kind, score: a.s, lo: [b[0], b[1]], hi: [b[2], b[3]] })
     });
     Some(found.collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sulla facciata di esempio deve ritrovare quasi tutti gli elementi disegnati, senza inventarne.
+    #[test]
+    fn finds_the_example() {
+        let (mut p, photo) = Project::load(include_bytes!("../assets/esempio.boxmisura")).unwrap();
+        let pl = p.solve().unwrap();
+        let real: Vec<_> = p.items.iter().filter(|i| i.kind != Kind::Facade).cloned().collect();
+        p.items.retain(|i| i.kind == Kind::Facade);
+        let a = area(&p, &pl).unwrap();
+        let t = std::time::Instant::now();
+        let r = crate::rectify::render(&photo.rgb, &p, &pl, a, side(a.1[0] - a.0[0], a.1[1] - a.0[1]) * 3);
+        let found = find(&r, &p, &pl).unwrap();
+        println!("{} ms", t.elapsed().as_millis());
+        for f in &found {
+            println!("{:?} {:.2} {:.2?} {:.2?} -> {:.2} x {:.2}", f.kind, f.score, f.lo, f.hi, f.hi[0] - f.lo[0], f.hi[1] - f.lo[1]);
+        }
+        let hit = real.iter().filter(|i| {
+            let b = bounds(&i.pts.iter().filter_map(|q| pl.to_metric(*q)).collect::<Vec<_>>());
+            found.iter().any(|f| f.score >= DEFAULT_SCORE && iou(&b, &[f.lo[0], f.lo[1], f.hi[0], f.hi[1]]) > 0.6)
+        });
+        assert_eq!(found.iter().filter(|f| f.kind == Kind::Door).count(), 2);
+        assert!(hit.count() * 10 >= real.len() * 8);
+        assert!(found.iter().filter(|f| f.score >= DEFAULT_SCORE).count() <= real.len() + 1);
+    }
 }

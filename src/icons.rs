@@ -1,4 +1,5 @@
 //! Icone dei menu, su griglia 24x24, uguali a quelle dell'app Android. Create da `tools/icone_menu.py`.
+#![allow(clippy::approx_constant)]
 
 pub type Icon = &'static [&'static [[f32; 2]]];
 

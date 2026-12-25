@@ -55,6 +55,10 @@ fn link(ui: &mut egui::Ui, icon: Icon, label: &str, value: &str) -> bool {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+fn pal_of(ctx: &egui::Context) -> style::Palette {
+    if ctx.global_style().visuals.dark_mode { style::DARK } else { style::LIGHT }
+}
+
 fn head(ui: &mut egui::Ui, t: &str) {
     ui.add_space(12.0);
     ui.label(RichText::new(t).strong().size(17.0));
@@ -128,7 +132,7 @@ impl App {
     pub(super) fn info_page(&mut self, ctx: &egui::Context) {
         let Some(page) = self.page else { return };
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let r = egui::Modal::new(egui::Id::unique("informazioni")).show(ctx, |ui| {
+        let r = egui::Modal::new(egui::Id::unique("informazioni")).frame(egui::Frame::new().fill(pal_of(ctx).card).corner_radius(CornerRadius::same(18)).inner_margin(Margin { left: 26, right: 18, top: 20, bottom: 18 })).show(ctx, |ui| {
             ui.set_width(560.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(if page == Page::Guide { tr("Come funziona", "How it works") } else { tr("Autore e informazioni", "Author and information") }).size(21.0).strong());
@@ -139,7 +143,7 @@ impl App {
                 });
             });
             let h = (ctx.content_rect().height() - 160.0).min(600.0);
-            egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
                 ui.set_width(544.0);
                 if page == Page::Guide { guide(ui) } else { self.about(ui) }
             });
