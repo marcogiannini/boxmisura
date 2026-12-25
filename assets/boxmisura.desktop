@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=BoxMisura
+GenericName=Facade measurement
+GenericName[it]=Misura facciate
+Comment=Measure a building facade from a photo
+Comment[it]=Misura la facciata di un edificio da una foto
+Exec=boxmisura %f
+Icon=boxmisura
+Terminal=false
+Categories=Graphics;Engineering;
+Keywords=facade;measure;photo;facciata;misura;prospetto;geometra;dxf;

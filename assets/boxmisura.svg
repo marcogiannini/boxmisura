@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Scatola di Marco's Box -->
+  <path d="M28 92 H228 V196 A24 24 0 0 1 204 220 H52 A24 24 0 0 1 28 196 Z" fill="#ff8a1f"/>
+  <rect x="12" y="34" width="232" height="60" rx="20" fill="#c2410c"/>
+  <rect x="107" y="34" width="42" height="60" fill="#ffd2a1"/>
+  <!-- Facciata con la quota di BoxMisura -->
+  <path d="M66 106 H146 V208 H66 Z" fill="#0d1117"/>
+  <path d="M78 118 H98 V138 H78 Z M114 118 H134 V138 H114 Z M78 150 H98 V170 H78 Z M114 150 H134 V170 H114 Z M96 182 H116 V208 H96 Z" fill="#ff8a1f"/>
+  <path d="M178 110 V204 M164 110 H192 M164 204 H192 M171 157 H185" fill="none" stroke="#0d1117" stroke-width="10" stroke-linecap="round"/>
+</svg>
