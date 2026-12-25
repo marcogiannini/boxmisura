@@ -110,6 +110,9 @@ impl App {
     }
 
     fn drawing(&self) -> bool {
+        if self.proposals.is_some() || self.search.is_some() {
+            return false;
+        }
         match self.step {
             Step::Plane => self.doc.as_ref().is_some_and(|d| d.p.plane.is_none()),
             Step::Scale | Step::Items => self.tool != Tool::Select,
@@ -174,6 +177,9 @@ impl App {
 
     /// Cosa c'è sotto il puntatore da poter trascinare.
     fn grab_at(&self, s: Pos2, map: &Map) -> Option<(Drag, Pos2)> {
+        if self.proposals.is_some() || self.search.is_some() {
+            return None;
+        }
         let d = self.doc.as_ref()?;
         let near = |p: P| map.screen(p).filter(|q| q.distance(s) < REACH);
         match self.step {
@@ -218,6 +224,37 @@ impl App {
             }
         }
         best.map(|b| b.0)
+    }
+
+    /// Toglie o rimette la proposta sotto il puntatore: la più piccola, se sono più d'una.
+    fn toggle_at(&mut self, s: Pos2, map: &Map) {
+        let c = [s.x as f64, s.y as f64];
+        let t = self.threshold;
+        let hit = self.proposals.iter_mut().flatten().filter(|q| q.score >= t).filter_map(|q| {
+            let v: Vec<P> = map.line(&q.item.pts, true).iter().map(|p| [p.x as f64, p.y as f64]).collect();
+            (v.len() > 2 && geom::contains(&v, c)).then(|| (geom::area(&v), q))
+        });
+        if let Some((_, q)) = hit.min_by(|a, b| a.0.total_cmp(&b.0)) {
+            q.removed = !q.removed;
+        }
+    }
+
+    /// Proposte del riconoscimento: colorate quelle da aggiungere, solo un filo bianco per quelle tolte.
+    fn draw_proposals(&self, painter: &egui::Painter, map: &Map) {
+        for q in self.proposals.iter().flatten().filter(|q| q.score >= self.threshold) {
+            let pts = map.line(&q.item.pts, true);
+            if q.removed {
+                painter.add(Shape::closed_line(pts, Stroke::new(1.0, Color32::from_white_alpha(150))));
+                continue;
+            }
+            let [r, g, b] = q.item.kind.rgb();
+            let c = Color32::from_rgb(r, g, b);
+            if pts.len() == 4 {
+                painter.add(Shape::convex_polygon(pts.clone(), c.gamma_multiply(0.25), Stroke::NONE));
+            }
+            painter.add(Shape::closed_line(pts.clone(), Stroke::new(4.2, Color32::from_black_alpha(100))));
+            painter.add(Shape::closed_line(pts, Stroke::new(2.2, c)));
+        }
     }
 
     fn drag_to(&mut self, s: Pos2, delta: Vec2, map: &Map) {
@@ -332,7 +369,9 @@ impl App {
         if resp.clicked() {
             ui.ctx().memory_mut(|m| if let Some(f) = m.focused() { m.surrender_focus(f) });
             if let Some(s) = resp.interact_pointer_pos() {
-                if self.drawing() {
+                if self.proposals.is_some() {
+                    self.toggle_at(s, &map);
+                } else if self.drawing() {
                     self.place(s, &map);
                 } else if matches!(self.step, Step::Items | Step::Results) {
                     self.selected = self.item_at(s, &map);
@@ -353,6 +392,7 @@ impl App {
 
         let hover = resp.hover_pos();
         self.draw_overlay(&painter, &map);
+        self.draw_proposals(&painter, &map);
         self.draw_draft(&painter, &map, hover);
 
         let target = if self.drag.is_some_and(|g| !matches!(g, Drag::Pan | Drag::Move(_))) {
@@ -438,7 +478,9 @@ impl App {
                 handle(painter, a, REF_COLOR, self.drag == Some(Drag::RefEnd(i, false)));
                 handle(painter, b, REF_COLOR, self.drag == Some(Drag::RefEnd(i, true)));
                 let n = if r.len > 0.0 { format!("M{}: {} m", i + 1, i18n::num(r.len, 2)) } else { format!("M{}: ?", i + 1) };
-                tag(painter, a + (b - a) * 0.5 + vec2(0.0, -18.0), &n, REF_COLOR);
+                // Le misure verticali hanno l'etichetta di lato, quelle orizzontali sotto: così non si coprono.
+                let off = if (b.y - a.y).abs() > (b.x - a.x).abs() { vec2(52.0, 0.0) } else { vec2(0.0, 22.0) };
+                tag(painter, a + (b - a) * 0.5 + off, &n, REF_COLOR);
             }
         }
         if !matches!(self.step, Step::Items | Step::Results) {

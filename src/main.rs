@@ -2,9 +2,12 @@
 
 mod app;
 mod config;
+mod detect;
 mod export;
 mod geom;
 mod i18n;
+mod icons;
+mod net;
 mod project;
 mod rectify;
 mod style;

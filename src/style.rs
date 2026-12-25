@@ -1,5 +1,6 @@
 //! Aspetto grafico di BoxMisura (lo stesso di BoxSentry): colori di Marco's Box, caratteri e componenti riutilizzabili.
 
+use crate::icons::Icon;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, TextStyle, Ui, Vec2,
 };
@@ -11,6 +12,8 @@ pub struct Palette {
     pub sidebar: Color32,
     pub card: Color32,
     pub card_border: Color32,
+    pub raised: Color32,
+    pub on_accent: Color32,
     pub text: Color32,
     pub weak: Color32,
     pub accent: Color32,
@@ -29,6 +32,8 @@ pub const DARK: Palette = Palette {
     sidebar: Color32::from_rgb(0x0d, 0x0f, 0x12),
     card: Color32::from_rgb(0x1c, 0x1f, 0x25),
     card_border: Color32::from_rgb(0x2c, 0x31, 0x39),
+    raised: Color32::from_rgb(0x27, 0x2b, 0x33),
+    on_accent: Color32::from_rgb(0x1a, 0x0e, 0x02),
     text: Color32::from_rgb(0xec, 0xee, 0xf1),
     weak: Color32::from_rgb(0xa9, 0xb0, 0xb9),
     accent: ORANGE,
@@ -44,6 +49,8 @@ pub const LIGHT: Palette = Palette {
     sidebar: Color32::from_rgb(0xff, 0xff, 0xff),
     card: Color32::from_rgb(0xff, 0xff, 0xff),
     card_border: Color32::from_rgb(0xe1, 0xe4, 0xe8),
+    raised: Color32::from_rgb(0xec, 0xee, 0xf2),
+    on_accent: Color32::WHITE,
     text: Color32::from_rgb(0x1b, 0x1f, 0x24),
     weak: Color32::from_rgb(0x55, 0x5e, 0x69),
     accent: ORANGE_DARK,
@@ -135,39 +142,138 @@ pub fn card<R>(ui: &mut Ui, stripe: Option<Color32>, add: impl FnOnce(&mut Ui) -
 
 /// Pulsante principale (arancione).
 pub fn primary_button(ui: &mut Ui, text: &str, enabled: bool, width: f32) -> egui::Response {
-    let b = egui::Button::new(RichText::new(text).strong().size(16.0).color(Color32::WHITE))
-        .fill(ORANGE_DARK)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(10));
-    let w = ui.available_width().min(width);
-    ui.add_enabled_ui(enabled, |ui| ui.add_sized([w, 42.0], b)).inner
-}
-
-/// Passo della barra laterale: numero, testo e spunta quando è completo.
-pub fn nav_item(ui: &mut Ui, selected: bool, enabled: bool, icon: &str, label: &str, done: bool) -> egui::Response {
     let p = pal(ui);
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 38.0), if enabled { Sense::click() } else { Sense::hover() });
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-    let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
-    let painter = ui.painter();
-    if selected {
-        painter.rect_filled(rect, CornerRadius::same(9), p.accent_soft);
-        painter.rect_filled(Rect::from_min_size(rect.min + Vec2::new(0.0, 8.0), Vec2::new(4.0, rect.height() - 16.0)), CornerRadius::same(2), p.accent);
-    } else if resp.hovered() && enabled {
-        painter.rect_filled(rect, CornerRadius::same(9), p.card_border.gamma_multiply(0.5));
-    }
-    let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.45) };
-    painter.text(rect.left_center() + Vec2::new(24.0, 0.0), Align2::CENTER_CENTER, icon, FontId::proportional(16.0), if selected { p.accent } else { dim(p.weak) });
-    painter.text(rect.left_center() + Vec2::new(44.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(15.0), if selected { p.text } else { dim(p.weak) });
-    if done {
-        painter.text(rect.right_center() - Vec2::new(12.0, 0.0), Align2::RIGHT_CENTER, "✔", FontId::proportional(14.0), p.ok);
-    }
-    resp
+    let b = egui::Button::new(RichText::new(text).strong().size(15.5).color(p.on_accent)).fill(p.accent).stroke(Stroke::NONE).corner_radius(CornerRadius::same(12));
+    let w = ui.available_width().min(width);
+    ui.add_enabled_ui(enabled, |ui| ui.add_sized([w, 44.0], b)).inner
 }
 
 /// Testo secondario (grigio) che va a capo.
 pub fn weak(ui: &mut Ui, text: impl Into<String>) {
     let p = pal(ui);
     ui.add(egui::Label::new(RichText::new(text.into()).color(p.weak)).wrap());
+}
+
+/// Disegna un'icona dentro `rect`.
+pub fn paint_icon(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
+    let k = rect.width() / 24.0;
+    let s = Stroke::new((1.8 * k).max(1.2), color);
+    for l in icon {
+        let pts: Vec<Pos2> = l.iter().map(|p| rect.min + Vec2::new(p[0], p[1]) * k).collect();
+        // I tratti lunghissimi un centesimo sono puntini.
+        if pts.len() == 2 && pts[0].distance(pts[1]) < 0.5 {
+            painter.circle_filled(pts[0], 1.35 * k, color);
+        } else {
+            painter.add(egui::Shape::line(pts, s));
+        }
+    }
+}
+
+/// Linea di quota, come nelle tavole di un progetto: è il segno di BoxMisura.
+pub fn quota(painter: &egui::Painter, a: Pos2, b: Pos2, color: Color32, bold: bool, ends: [bool; 2]) {
+    painter.line_segment([a, b], Stroke::new(if bold { 3.0 } else { 1.5 }, color));
+    for p in [a, b].iter().zip(ends).filter(|x| x.1).map(|x| *x.0) {
+        painter.line_segment([p + Vec2::new(-4.5, 4.5), p + Vec2::new(4.5, -4.5)], Stroke::new(2.0, color));
+    }
+}
+
+fn hand(ui: &mut Ui, size: Vec2, enabled: bool, label: &str) -> (Rect, egui::Response) {
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(2.0, pal(ui).accent), egui::StrokeKind::Inside);
+    }
+    (rect, if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp })
+}
+
+/// Barra dei passi: una catena di quote, con il tratto corrente più marcato. Restituisce il passo scelto.
+pub fn rail(ui: &mut Ui, steps: &[(&str, bool)], current: usize, width: f32) -> Option<usize> {
+    let p = pal(ui);
+    let mut pick = None;
+    ui.spacing_mut().item_spacing.x = 0.0;
+    for (i, (label, enabled)) in steps.iter().enumerate() {
+        let (r, resp) = hand(ui, Vec2::new(width, 44.0), *enabled, label);
+        let on = i == current;
+        if resp.hovered() && *enabled && !on {
+            ui.painter().rect_filled(r.shrink2(Vec2::new(6.0, 4.0)), CornerRadius::same(8), p.card);
+        }
+        let c = if i <= current { p.accent } else if *enabled { p.weak } else { p.card_border };
+        let y = r.bottom() - 9.0;
+        quota(ui.painter(), Pos2::new(r.left(), y), Pos2::new(r.right(), y), c, on, [i == 0, true]);
+        let t = if on { p.text } else if *enabled { p.weak } else { p.weak.gamma_multiply(0.5) };
+        let g = ui.painter().layout_no_wrap((*label).into(), FontId::proportional(15.0), t);
+        let at = Pos2::new(r.center().x - g.size().x / 2.0, r.top() + 4.0);
+        ui.painter().galley(at, g.clone(), t);
+        if on {
+            // egui non ha il grassetto: un secondo passaggio a mezzo punto rinforza il testo.
+            ui.painter().galley(at + Vec2::new(0.5, 0.0), g, t);
+        }
+        if resp.clicked() {
+            pick = Some(i);
+        }
+    }
+    pick
+}
+
+/// Pulsante con la sola icona.
+pub fn icon_only(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> egui::Response {
+    let p = pal(ui);
+    let (r, resp) = hand(ui, Vec2::splat(36.0), enabled, label);
+    if resp.hovered() && enabled {
+        ui.painter().rect_filled(r, CornerRadius::same(10), p.card_border);
+    }
+    paint_icon(ui.painter(), icon, Rect::from_center_size(r.center(), Vec2::splat(21.0)), if enabled { p.text } else { p.weak.gamma_multiply(0.4) });
+    resp.on_hover_text(label)
+}
+
+/// Pulsante largo con icona e testo.
+pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, primary: bool, enabled: bool, width: f32) -> egui::Response {
+    let p = pal(ui);
+    let (r, resp) = hand(ui, Vec2::new(width, 44.0), enabled, label);
+    let (mut fill, ink) = if primary { (p.accent, p.on_accent) } else { (p.raised, p.accent) };
+    if resp.hovered() && enabled {
+        fill = if primary { p.accent.gamma_multiply(0.88) } else { p.card_border };
+    }
+    let k = if enabled { 1.0 } else { 0.4 };
+    ui.painter().rect_filled(r, CornerRadius::same(12), fill.gamma_multiply(k));
+    let ink = ink.gamma_multiply(k);
+    let g = ui.painter().layout_no_wrap(label.into(), FontId::proportional(15.5), ink);
+    let x = r.center().x - (g.size().x + 30.0) / 2.0;
+    paint_icon(ui.painter(), icon, Rect::from_center_size(Pos2::new(x + 10.0, r.center().y), Vec2::splat(20.0)), ink);
+    let at = Pos2::new(x + 30.0, r.center().y - g.size().y / 2.0);
+    ui.painter().galley(at, g.clone(), ink);
+    ui.painter().galley(at + Vec2::new(0.4, 0.0), g, ink);
+    resp
+}
+
+/// Casella con l'icona sopra e il nome sotto: strumenti e azioni.
+pub fn tile(ui: &mut Ui, icon: Icon, label: &str, color: Color32, on: bool, width: f32) -> egui::Response {
+    let p = pal(ui);
+    let (r, resp) = hand(ui, Vec2::new(width, 58.0), true, label);
+    if on {
+        ui.painter().rect(r, CornerRadius::same(11), color.gamma_multiply(0.22), Stroke::new(1.2, color), egui::StrokeKind::Inside);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(r, CornerRadius::same(11), p.card_border);
+    }
+    let tint = if color == p.text && !on { p.weak } else { color };
+    paint_icon(ui.painter(), icon, Rect::from_center_size(r.center() - Vec2::new(0.0, 9.0), Vec2::splat(22.0)), tint);
+    ui.painter().text(Pos2::new(r.center().x, r.bottom() - 14.0), Align2::CENTER_CENTER, label, FontId::proportional(12.0), if on { p.text } else { p.weak });
+    resp
+}
+
+/// Voce di menu con icona.
+pub fn menu_item(ui: &mut Ui, icon: Icon, label: &str, hint: &str) -> bool {
+    let p = pal(ui);
+    let (r, resp) = hand(ui, Vec2::new(270.0, 38.0), true, label);
+    if resp.hovered() {
+        ui.painter().rect_filled(r, CornerRadius::same(9), p.accent_soft);
+    }
+    paint_icon(ui.painter(), icon, Rect::from_center_size(r.left_center() + Vec2::new(21.0, 0.0), Vec2::splat(20.0)), p.accent);
+    ui.painter().text(r.left_center() + Vec2::new(44.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(15.0), p.text);
+    ui.painter().text(r.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER, hint, FontId::proportional(13.0), p.weak);
+    let hit = resp.clicked();
+    if hit {
+        ui.close();
+    }
+    hit
 }

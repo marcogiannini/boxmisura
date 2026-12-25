@@ -1,6 +1,7 @@
-//! Interfaccia grafica: passi a sinistra, foto al centro, comandi del passo a destra.
+//! Interfaccia grafica: passi in alto, foto al centro, comandi del passo a destra.
 
 mod canvas;
+mod pages;
 mod panels;
 
 use std::path::{Path, PathBuf};
@@ -9,13 +10,16 @@ use std::time::Instant;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, Vec2};
 
 use crate::config::Config;
+use crate::detect;
 use crate::geom::{P, Plane};
 use crate::i18n::{self, tr};
+use crate::icons;
 use crate::project::{self, Kind, Photo, Project, ShapeKind};
 use crate::rectify::{self, Rectified};
-use crate::style::{self, card, pal, primary_button, weak};
+use crate::style::{self, card, icon_button, icon_only, menu_item, pal, primary_button, weak};
 
 static ICON: &[u8] = include_bytes!("../assets/boxmisura.png");
+static MARK: &[u8] = include_bytes!("../assets/marchio.png");
 static LOGO_DARK: &[u8] = include_bytes!("../assets/logo-on-dark.png");
 static LOGO_LIGHT: &[u8] = include_bytes!("../assets/logo-on-light.png");
 static EXAMPLE: &[u8] = include_bytes!("../assets/esempio.boxmisura");
@@ -114,10 +118,27 @@ enum Pending {
     Example,
 }
 
+/// Elemento proposto dal riconoscimento: si aggiunge al progetto solo dopo la conferma.
+struct Proposal {
+    item: project::Item,
+    score: f64,
+    removed: bool,
+}
+
+/// Risultato del riconoscimento, con il progetto da cui è partito.
+type Search = std::sync::mpsc::Receiver<(Project, Option<Vec<detect::Found>>)>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Guide,
+    About,
+}
+
 pub struct App {
     config: Config,
     icon: Tex,
     logos: [Tex; 2],
+    mark: Tex,
     doc: Option<Doc>,
     step: Step,
     tool: Tool,
@@ -132,6 +153,10 @@ pub struct App {
     status: Option<(bool, String, Instant)>,
     pending: Option<Pending>,
     focus_ref: Option<usize>,
+    search: Option<Search>,
+    proposals: Option<Vec<Proposal>>,
+    threshold: f64,
+    page: Option<Page>,
     closing: bool,
     title: String,
 }
@@ -143,6 +168,7 @@ impl App {
         let mut a = App {
             icon: texture(ctx, "icona", ICON),
             logos: [texture(ctx, "logo-scuro", LOGO_DARK), texture(ctx, "logo-chiaro", LOGO_LIGHT)],
+            mark: texture(ctx, "marchio", MARK),
             config,
             doc: None,
             step: Step::Photo,
@@ -157,6 +183,10 @@ impl App {
             status: None,
             pending: None,
             focus_ref: None,
+            search: None,
+            proposals: None,
+            threshold: detect::DEFAULT_SCORE,
+            page: None,
             closing: false,
             title: String::new(),
         };
@@ -200,6 +230,7 @@ impl App {
     fn go(&mut self, s: Step) {
         self.step = s;
         self.draft.clear();
+        self.proposals = None;
         self.drag = None;
         self.tool = Tool::Select;
         if s < Step::Items {
@@ -231,6 +262,8 @@ impl App {
         self.views = [FIT; 2];
         self.flat_view = false;
         self.selected = None;
+        self.search = None;
+        self.proposals = None;
         self.kind = Kind::Facade;
     }
 
@@ -333,6 +366,7 @@ impl App {
             to.push(std::mem::replace(&mut d.p, p));
             d.last = d.p.clone();
             self.selected = None;
+            self.proposals = None;
             self.draft.clear();
             if !self.enabled(self.step) {
                 self.resume();
@@ -427,7 +461,7 @@ impl App {
             && self.draft.pop().is_none() && self.step == Step::Items {
                 self.delete_selected();
             }
-        if esc {
+        if esc && self.proposals.take().is_none() {
             if self.draft.is_empty() {
                 self.tool = Tool::Select;
                 self.selected = None;
@@ -439,58 +473,164 @@ impl App {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
+    /// Barra in alto: nome del progetto, passi e azioni sempre disponibili.
+    fn header(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let p = pal(ui);
-        ui.horizontal(|ui| {
-            show_image(ui, &self.icon, 38.0);
-            ui.vertical(|ui| {
-                ui.label(RichText::new("BoxMisura").strong().size(19.0));
-                ui.label(RichText::new(tr("Misura facciate da una foto", "Measure facades from a photo")).size(12.0).color(p.weak));
+        let full = ui.max_rect();
+        let open = self.doc.is_some() && self.step != Step::Photo;
+        ui.horizontal_centered(|ui| {
+            show_image(ui, &self.icon, 40.0);
+            ui.label(RichText::new("BoxMisura").strong().size(19.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let more = icon_only(ui, icons::MORE, "Menu", true);
+                egui::Popup::menu(&more).show(|ui| self.menu(ui, &ctx));
+                if open {
+                    let (u, r, dirty) = self.doc.as_ref().map_or((false, false, false), |d| (!d.undo.is_empty() || d.p != d.last, !d.redo.is_empty(), d.dirty()));
+                    if icon_only(ui, icons::SAVE, tr("Salva il progetto (Ctrl+S)", "Save the project (Ctrl+S)"), dirty).clicked() {
+                        self.save(false);
+                    }
+                    if icon_only(ui, icons::REDO, tr("Ripeti (Ctrl+Y)", "Redo (Ctrl+Y)"), r).clicked() {
+                        self.undo(false);
+                    }
+                    if icon_only(ui, icons::UNDO, tr("Annulla (Ctrl+Z)", "Undo (Ctrl+Z)"), u).clicked() {
+                        self.undo(true);
+                    }
+                }
             });
         });
-        ui.add_space(18.0);
-        let steps = [
-            (Step::Photo, "1", tr("Foto", "Photo")),
-            (Step::Plane, "2", tr("Piano", "Plane")),
-            (Step::Scale, "3", tr("Misure note", "Known lengths")),
-            (Step::Items, "4", tr("Elementi", "Elements")),
-            (Step::Results, "5", tr("Risultati", "Results")),
-        ];
-        for (i, (s, n, label)) in steps.iter().enumerate() {
-            let done = steps.get(i + 1).is_some_and(|x| self.enabled(x.0));
-            if style::nav_item(ui, self.step == *s, self.enabled(*s), n, label, done).clicked() {
-                self.go(*s);
+        if open {
+            let steps = [(Step::Plane, tr("Piano", "Plane")), (Step::Scale, tr("Misure", "Lengths")), (Step::Items, tr("Elementi", "Elements")), (Step::Results, tr("Risultati", "Results"))];
+            let l: Vec<(&str, bool)> = steps.iter().map(|(s, l)| (*l, self.enabled(*s))).collect();
+            let now = steps.iter().position(|(s, _)| *s == self.step).unwrap_or(0);
+            let w = ((full.width() - 460.0) / 4.0).clamp(90.0, 140.0);
+            let r = egui::Rect::from_center_size(full.center() + Vec2::new(10.0, 2.0), Vec2::new(w * 4.0, 46.0));
+            let pick = ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Min)), |ui| style::rail(ui, &l, now, w)).inner;
+            if let Some(i) = pick {
+                self.go(steps[i].0);
             }
         }
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).size(12.0).color(p.weak));
-            let logo = &self.logos[usize::from(self.config.light)];
-            if ui.available_height() > 190.0
-                && let Some(r) = show_image(ui, logo, 180.0)
-                && r.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("www.marcosbox.com").clicked()
-            {
-                open_url("https://www.marcosbox.com");
+        ui.painter().hline(full.expand(20.0).x_range(), full.bottom() + 8.0, Stroke::new(1.0, p.card_border));
+    }
+
+    fn menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if menu_item(ui, icons::FOLDER, tr("Apri foto o progetto", "Open photo or project"), "Ctrl+O") {
+            self.choose_file(ctx);
+        }
+        if self.doc.is_some() {
+            if menu_item(ui, icons::SAVE, tr("Salva con nome", "Save as"), "Ctrl+Shift+S") {
+                self.save(true);
             }
-            ui.add_space(6.0);
-            let wide = |ui: &mut egui::Ui, t: RichText| {
-                let s = Vec2::new(ui.available_width(), 30.0);
-                ui.add(egui::Button::new(t.size(13.5)).min_size(s)).clicked()
-            };
-            if wide(ui, RichText::new(tr("♥  Sostieni BoxMisura", "♥  Support BoxMisura")).color(p.accent)) {
-                open_url("https://ko-fi.com/marcosbox");
+            if self.step != Step::Photo && menu_item(ui, icons::GALLERY, tr("Pagina iniziale", "Start page"), "") {
+                self.go(Step::Photo);
             }
-            if wide(ui, RichText::new(tr("🌐  English", "🌐  Italiano"))) {
-                i18n::set_english(!i18n::english());
-                self.config.english = Some(i18n::english());
-                self.config.save();
-            }
-            if wide(ui, RichText::new(if self.config.light { tr("🌙  Tema scuro", "🌙  Dark theme") } else { tr("☀  Tema chiaro", "☀  Light theme") })) {
-                self.config.light = !self.config.light;
-                self.config.save();
-                self.apply_theme(&ctx);
-            }
+        }
+        if menu_item(ui, icons::BUILDING, tr("Apri l'esempio", "Open the example"), "") {
+            self.request(ctx, Pending::Example);
+        }
+        ui.separator();
+        if menu_item(ui, icons::THEME, if self.config.light { tr("Tema scuro", "Dark theme") } else { tr("Tema chiaro", "Light theme") }, "") {
+            self.config.light = !self.config.light;
+            self.config.save();
+            self.apply_theme(ctx);
+        }
+        if menu_item(ui, icons::GLOBE, tr("English", "Italiano"), "") {
+            i18n::set_english(!i18n::english());
+            self.config.english = Some(i18n::english());
+            self.config.save();
+        }
+        ui.separator();
+        if menu_item(ui, icons::HELP, tr("Come funziona", "How it works"), "") {
+            self.page = Some(Page::Guide);
+        }
+        if menu_item(ui, icons::INFO, tr("Autore e informazioni", "Author and information"), "") {
+            self.page = Some(Page::About);
+        }
+        if menu_item(ui, icons::HEART, tr("Sostieni BoxMisura", "Support BoxMisura"), "Ko-fi") {
+            open_url("https://ko-fi.com/marcosbox");
+        }
+    }
+
+    // Riconoscimento automatico.
+
+    fn recognise(&mut self, ctx: &egui::Context) {
+        let Some(pl) = self.plane() else { return };
+        let Some(d) = &self.doc else { return };
+        let (p, rgb, ctx) = (d.p.clone(), d.photo.rgb.clone(), ctx.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let found = detect::area(&p, &pl).and_then(|a| {
+                let side = detect::side(a.1[0] - a.0[0], a.1[1] - a.0[1]);
+                detect::find(&rectify::render(&rgb, &p, &pl, a, side * 3), &p, &pl)
+            });
+            let _ = tx.send((p, found));
+            ctx.request_repaint();
         });
+        self.search = Some(rx);
+        self.selected = None;
+        self.draft.clear();
+        self.tool = Tool::Select;
+    }
+
+    fn receive(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = &self.search else { return };
+        let r = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            r => r.ok(),
+        };
+        self.search = None;
+        let Some((p, Some(found))) = r else {
+            return self.notify(false, tr("Il riconoscimento non è riuscito. Puoi disegnare gli elementi a mano.", "Recognition failed. You can draw the elements by hand."));
+        };
+        if self.step != Step::Items || self.doc.as_ref().is_none_or(|d| d.p != p) {
+            return;
+        }
+        let Some(pl) = self.plane() else { return };
+        let l: Vec<Proposal> = found
+            .iter()
+            .filter_map(|f| Some(Proposal { item: project::Item { kind: f.kind, name: String::new(), shape: ShapeKind::Rect, pts: canvas::rect_from(&pl, f.lo, f.hi)?, depth: 0.0 }, score: f.score, removed: false }))
+            .collect();
+        if l.is_empty() {
+            return self.notify(true, tr("Nessun nuovo elemento trovato. Puoi disegnarli a mano.", "No new elements found. You can draw them by hand."));
+        }
+        self.threshold = if l.iter().any(|q| q.score >= detect::DEFAULT_SCORE) { detect::DEFAULT_SCORE } else { detect::MIN_SCORE };
+        self.proposals = Some(l);
+        self.flat_view = true;
+    }
+
+    fn accept(&mut self) {
+        let Some(pl) = self.plane() else { return };
+        let Some(l) = self.proposals.take() else { return };
+        let Some(d) = &mut self.doc else { return };
+        // Dall'alto a sinistra: così la numerazione segue i piani.
+        let mut l: Vec<(P, f64, project::Item)> = l
+            .into_iter()
+            .filter(|q| q.score >= self.threshold && !q.removed)
+            .filter_map(|q| {
+                let (a, b) = pl.to_metric(q.item.pts[0]).zip(pl.to_metric(q.item.pts[2]))?;
+                Some((a, b[1] - a[1], q.item))
+            })
+            .collect();
+        l.sort_by(|a, b| a.0[1].total_cmp(&b.0[1]));
+        let mut h: Vec<f64> = l.iter().map(|x| x.1).collect();
+        h.sort_by(f64::total_cmp);
+        let gap = h.get(h.len() / 2).copied().unwrap_or(1.0) * 0.6;
+        let (mut row, mut top) = (0, f64::MIN);
+        let mut rows: Vec<(usize, f64, project::Item)> = vec![];
+        for (a, _, it) in l {
+            if a[1] - top > gap {
+                row += 1;
+                top = a[1];
+            }
+            rows.push((row, a[0], it));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        for (_, _, mut it) in rows {
+            it.name = d.p.next_name(it.kind, it.shape);
+            d.p.items.push(it);
+        }
     }
 
     fn unsaved_dialog(&mut self, ctx: &egui::Context) {
@@ -562,36 +702,39 @@ impl eframe::App for App {
         }
 
         let p = pal(ui);
-        egui::Panel::left("passi")
-            .resizable(false)
-            .exact_size(224.0)
-            .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin::symmetric(12, 14)).stroke(Stroke::new(1.0, p.card_border)))
-            .show(ui, |ui| self.sidebar(ui));
+        self.receive();
+        egui::Panel::top("testata").exact_size(64.0).show_separator_line(false).frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(16, 8))).show(ui, |ui| self.header(ui));
 
         if self.doc.is_none() || self.step == Step::Photo {
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(28, 20))).show(ui, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(32, 16))).show(ui, |ui| {
                 self.status_line(ui);
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.photo_page(ui));
             });
         } else {
-            egui::Panel::right("comandi")
-                .resizable(false)
-                .exact_size(352.0)
-                .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(14, 14)).stroke(Stroke::new(1.0, p.card_border)))
-                .show(ui, |ui| {
+            egui::Panel::right("comandi").resizable(false).exact_size(372.0).show_separator_line(false).frame(egui::Frame::new().fill(p.card)).show(ui, |ui| {
+                egui::Panel::bottom("azioni").show_separator_line(false).frame(egui::Frame::new().fill(p.card).inner_margin(Margin { left: 18, right: 18, top: 10, bottom: 16 })).show(ui, |ui| self.footer(ui));
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(p.card).inner_margin(Margin { left: 18, right: 8, top: 16, bottom: 0 })).show(ui, |ui| {
                     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                         ui.set_width((ui.available_width() - 10.0).max(100.0));
                         self.panel(ui);
                     });
                 });
+            });
             if self.flat_view {
                 self.update_flat(&ctx);
             }
             egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
-                self.toolbar(ui);
+                let r = ui.available_rect_before_wrap();
                 self.canvas(ui);
+                self.view_switch(&ctx, r);
+                if self.status.is_some() {
+                    egui::Area::new(egui::Id::unique("messaggio")).pivot(egui::Align2::CENTER_TOP).fixed_pos(r.center_top() + Vec2::new(0.0, 14.0)).show(&ctx, |ui| {
+                        egui::Frame::new().fill(p.card).corner_radius(CornerRadius::same(8)).show(ui, |ui| self.status_line(ui));
+                    });
+                }
             });
         }
+        self.info_page(&ctx);
         self.unsaved_dialog(&ctx);
         self.track_undo(&ctx);
     }
@@ -609,7 +752,8 @@ impl App {
             }
             let c: Color32 = if *ok { p.ok } else { p.crit };
             egui::Frame::new().fill(c.gamma_multiply(0.14)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 5)).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(msg).color(c)).truncate());
+                ui.set_max_width(620.0);
+                ui.add(egui::Label::new(RichText::new(msg).color(c)).wrap());
             });
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }

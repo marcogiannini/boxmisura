@@ -1,4 +1,4 @@
-//! Pagina iniziale, barra degli strumenti e comandi di ogni passo.
+//! Comandi di ogni passo.
 
 use super::*;
 use crate::export;
@@ -54,96 +54,102 @@ fn note(ui: &mut egui::Ui, c: Color32, t: &str) {
 }
 
 impl App {
-    pub(super) fn photo_page(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        ui.set_max_width(820.0);
-        ui.label(RichText::new(tr("Misura una facciata da una foto", "Measure a facade from a photo")).size(26.0));
-        weak(ui, tr("Scegli la foto, indica un rettangolo sulla facciata e scrivi una o due misure prese sul posto: BoxMisura calcola tutte le altre.", "Pick a photo, mark a rectangle on the facade and type one or two lengths taken on site: BoxMisura works out all the others."));
-        ui.add_space(12.0);
-        card(ui, None, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if primary_button(ui, tr("Apri foto o progetto", "Open photo or project"), true, 220.0).clicked() {
-                    self.choose_file(&ctx);
-                }
-                if ui.add(egui::Button::new(tr("Prova con un esempio", "Try an example")).min_size(Vec2::new(170.0, 42.0))).clicked() {
-                    self.request(&ctx, Pending::Example);
-                }
-            });
-            weak(ui, tr("Puoi anche trascinare il file in questa finestra. I progetti salvati dall'app Android si aprono qui.", "You can also drop the file onto this window. Projects saved by the Android app open here."));
-        });
-        if let Some(d) = &mut self.doc {
-            ui.add_space(8.0);
-            card(ui, None, |ui| {
+    /// Foto originale o raddrizzata, e ingrandimento: stanno sulla foto, perché cambiano quello che si vede lì.
+    pub(super) fn view_switch(&mut self, ctx: &egui::Context, r: egui::Rect) {
+        egui::Area::new(egui::Id::unique("vista")).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(r.center_bottom() - Vec2::new(0.0, 16.0)).show(ctx, |ui| {
+            let p = pal(ui);
+            egui::Frame::new().fill(p.card).stroke(Stroke::new(1.0, p.card_border)).corner_radius(CornerRadius::same(24)).inner_margin(Margin::same(5)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(tr("Nome del progetto", "Project name"));
-                    ui.add(egui::TextEdit::singleline(&mut d.p.name).desired_width(320.0));
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if self.step > Step::Scale {
+                        for (on, l, h) in [(false, tr("Foto", "Photo"), tr("La foto originale", "The original photo")), (true, tr("Raddrizzata", "Straightened"), tr("La facciata vista di fronte", "The facade seen square-on"))] {
+                            let sel = self.flat_view == on;
+                            let t = RichText::new(l).strong().color(if sel { p.on_accent } else { p.text });
+                            let b = egui::Button::new(t).fill(if sel { p.accent } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(CornerRadius::same(19)).min_size(Vec2::new(64.0, 36.0));
+                            if ui.add(b).on_hover_text(h).clicked() {
+                                self.flat_view = on;
+                            }
+                        }
+                    }
+                    if icon_only(ui, icons::MINUS, tr("Riduci", "Zoom out"), true).clicked() {
+                        self.zoom_by(0.8);
+                    }
+                    if icon_only(ui, icons::PLUS, tr("Ingrandisci (anche con la rotellina)", "Zoom in (or use the wheel)"), true).clicked() {
+                        self.zoom_by(1.25);
+                    }
+                    if ui.add(egui::Button::new(tr("Adatta", "Fit")).fill(Color32::TRANSPARENT).stroke(Stroke::NONE).corner_radius(CornerRadius::same(19)).min_size(Vec2::new(0.0, 36.0))).clicked() {
+                        self.views[usize::from(self.flat_view)] = FIT;
+                    }
                 });
-                let f = d.p.focal35.map_or(tr("focale non indicata nella foto", "focal length not in the photo").to_string(), |f| format!("{} {f:.0} mm", tr("focale equivalente", "equivalent focal length")));
-                weak(ui, format!("{} × {} px, {f}", d.p.width, d.p.height));
             });
-            ui.add_space(4.0);
-            if ui.button(tr("Continua", "Continue")).clicked() {
-                self.go(Step::Plane);
-            }
-        }
-        ui.add_space(14.0);
-        ui.label(RichText::new(tr("Per una foto che si misura bene", "For a photo that measures well")).size(19.0));
-        ui.add_space(4.0);
-        card(ui, None, |ui| {
-            for t in [
-                tr("Mettiti il più possibile di fronte, senza tagliare gli angoli dell'edificio.", "Stand as square-on as you can, without cropping the building's corners."),
-                tr("Usa l'obiettivo normale del telefono, non il grandangolo 0,5x.", "Use the phone's normal lens, not the 0.5x ultra-wide."),
-                tr("Prendi almeno due misure sul posto, una orizzontale e una verticale: più sono lunghe, meglio è.", "Take at least two lengths on site, one horizontal and one vertical: the longer, the better."),
-                tr("Segna anche la distanza da cui scatti: serve per correggere balconi e parti sporgenti.", "Note how far away you stand too: it corrects balconies and projecting parts."),
-            ] {
-                ui.horizontal_top(|ui| {
-                    ui.label(RichText::new("•").color(pal(ui).accent));
-                    ui.add(egui::Label::new(t).wrap());
-                });
-            }
         });
     }
 
-    pub(super) fn toolbar(&mut self, ui: &mut egui::Ui) {
-        let p = pal(ui);
-        egui::Frame::new().fill(p.sidebar).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (u, r, dirty) = self.doc.as_ref().map_or((false, false, false), |d| (!d.undo.is_empty() || d.p != d.last, !d.redo.is_empty(), d.dirty()));
-                if ui.selectable_label(!self.flat_view, tr("Foto", "Photo")).clicked() {
-                    self.flat_view = false;
+    /// Azioni fisse in fondo: la principale è sempre a destra.
+    pub(super) fn footer(&mut self, ui: &mut egui::Ui) {
+        let w = ui.available_width();
+        let half = (w - 8.0) * 0.42;
+        let rest = w - 8.0 - half;
+        let second = |ui: &mut egui::Ui, l: &str| ui.add_sized([half, 44.0], egui::Button::new(l).corner_radius(CornerRadius::same(12))).clicked();
+        ui.horizontal(|ui| match self.step {
+            _ if self.search.is_some() => {}
+            Step::Items if self.proposals.is_some() => {
+                let n = self.proposals.iter().flatten().filter(|q| q.score >= self.threshold && !q.removed).count();
+                if second(ui, tr("Scarta", "Discard")) {
+                    self.proposals = None;
                 }
-                let can = self.step > Step::Scale;
-                if ui.add_enabled(can, egui::Button::selectable(self.flat_view, tr("Raddrizzata", "Straightened"))).on_hover_text(tr("La facciata vista di fronte", "The facade seen square-on")).clicked() {
-                    self.flat_view = true;
+                let t = if n == 1 { tr("Aggiungi 1 elemento", "Add 1 element").to_string() } else { format!("{} {n} {}", tr("Aggiungi", "Add"), tr("elementi", "elements")) };
+                if primary_button(ui, &t, n > 0, rest).clicked() {
+                    self.accept();
                 }
-                ui.separator();
-                if ui.button("−").on_hover_text(tr("Riduci", "Zoom out")).clicked() {
-                    self.zoom_by(0.8);
+            }
+            Step::Photo => {}
+            Step::Plane => {
+                if self.doc.as_ref().is_some_and(|d| d.p.plane.is_some()) {
+                    if second(ui, tr("Ricomincia", "Start over")) && let Some(d) = &mut self.doc {
+                        d.p.plane = None;
+                    }
+                    if primary_button(ui, tr("Continua", "Continue"), self.enabled(Step::Scale), rest).clicked() {
+                        self.go(Step::Scale);
+                    }
                 }
-                if ui.button("+").on_hover_text(tr("Ingrandisci (anche con la rotellina)", "Zoom in (or use the wheel)")).clicked() {
-                    self.zoom_by(1.25);
+            }
+            Step::Scale => {
+                let drawing = self.tool == Tool::Reference;
+                if second(ui, if drawing { tr("Annulla", "Cancel") } else { tr("Aggiungi misura", "Add a length") }) {
+                    self.tool = if drawing { Tool::Select } else { Tool::Reference };
+                    self.draft.clear();
                 }
-                if ui.button(tr("Adatta", "Fit")).clicked() {
-                    self.views[usize::from(self.flat_view)] = FIT;
+                if primary_button(ui, tr("Continua", "Continue"), self.enabled(Step::Items), rest).clicked() {
+                    self.go(Step::Items);
                 }
-                ui.separator();
-                if ui.add_enabled(u, egui::Button::new("↩")).on_hover_text(tr("Annulla (Ctrl+Z)", "Undo (Ctrl+Z)")).clicked() {
-                    self.undo(true);
+            }
+            Step::Items => {
+                if self.tool == Tool::Draw(ShapeKind::Poly) && !self.draft.is_empty() {
+                    if primary_button(ui, tr("Chiudi il poligono", "Close the polygon"), self.draft.len() > 2, w).clicked() {
+                        self.finish_poly();
+                    }
+                } else if primary_button(ui, tr("Vedi i risultati", "See the results"), self.enabled(Step::Results), w).clicked() {
+                    self.go(Step::Results);
                 }
-                if ui.add_enabled(r, egui::Button::new("↪")).on_hover_text(tr("Ripeti (Ctrl+Y)", "Redo (Ctrl+Y)")).clicked() {
-                    self.undo(false);
-                }
-                if ui.add_enabled(dirty, egui::Button::new(tr("Salva", "Save"))).on_hover_text("Ctrl+S").clicked() {
-                    self.save(false);
-                }
-                self.status_line(ui);
-            });
+            }
+            Step::Results => {
+                let b = icon_button(ui, icons::SHARE, tr("Esporta", "Export"), true, true, w);
+                egui::Popup::menu(&b).show(|ui| self.export_menu(ui));
+            }
         });
     }
 
     pub(super) fn panel(&mut self, ui: &mut egui::Ui) {
         match self.step {
+            _ if self.search.is_some() => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(26.0));
+                    ui.label(RichText::new(tr("Cerco finestre, porte e balconi…", "Looking for windows, doors and balconies…")).size(17.0).strong());
+                });
+                weak(ui, tr("Tutto avviene su questo computer: la foto non viene inviata a nessuno.", "It all happens on this computer: the photo is not sent to anyone."));
+            }
+            Step::Items if self.proposals.is_some() => self.proposal_panel(ui),
             Step::Photo => {}
             Step::Plane => self.plane_panel(ui),
             Step::Scale => self.scale_panel(ui),
@@ -161,13 +167,6 @@ impl App {
             note(ui, p.ok, tr("Trascina gli angoli per rifinire: la griglia deve seguire davanzali e spigoli.", "Drag the corners to refine: the grid must follow sills and edges."));
         } else {
             note(ui, p.info, &if left == 1 { tr("Manca 1 angolo.", "1 corner to go.").to_string() } else { format!("{} {left} {}", tr("Mancano", ""), tr("angoli.", "corners to go.")).trim().to_string() });
-        }
-        ui.add_space(6.0);
-        if primary_button(ui, tr("Continua", "Continue"), done, 320.0).clicked() {
-            self.go(Step::Scale);
-        }
-        if done && ui.button(tr("Ricomincia i 4 angoli", "Redo the 4 corners")).clicked() && let Some(d) = &mut self.doc {
-            d.p.plane = None;
         }
         ui.add_space(10.0);
         let Some(d) = &mut self.doc else { return };
@@ -189,13 +188,8 @@ impl App {
         let p = pal(ui);
         title(ui, tr("Misure note", "Known lengths"), tr("Indica dove hai misurato e scrivi la lunghezza reale. Bastano due misure, una orizzontale e una verticale.", "Mark where you measured and type the real length. Two are enough, one horizontal and one vertical."));
         let plane = self.plane();
-        let drawing = self.tool == Tool::Reference;
-        let text = if drawing { tr("Fai clic sui due estremi…", "Click the two ends…") } else { tr("Aggiungi una misura", "Add a length") };
-        let full = drawing || self.doc.as_ref().is_some_and(|d| d.p.refs.is_empty());
-        let clicked = if full { primary_button(ui, text, true, 320.0).clicked() } else { ui.button(text).clicked() };
-        if clicked {
-            self.tool = if drawing { Tool::Select } else { Tool::Reference };
-            self.draft.clear();
+        if self.tool == Tool::Reference {
+            note(ui, p.info, if self.draft.is_empty() { tr("Fai clic sul primo estremo della misura.", "Click the first end of the length.") } else { tr("Ora fai clic sul secondo estremo.", "Now click the second end.") });
         }
         let Some(d) = &mut self.doc else { return };
         if let Some(q) = d.p.plane {
@@ -260,52 +254,59 @@ impl App {
                 note(ui, p.warn, src);
             }
         }
-        ui.add_space(6.0);
-        if primary_button(ui, tr("Continua", "Continue"), self.enabled(Step::Items), 320.0).clicked() {
-            self.go(Step::Items);
-        }
     }
 
     fn items_panel(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
-        title(ui, tr("Disegna gli elementi", "Draw the elements"), tr("Parti dalla facciata, poi finestre, porte e balconi. Per un rettangolo bastano due angoli opposti.", "Start with the facade, then windows, doors and balconies. A rectangle needs just two opposite corners."));
-        card(ui, None, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for k in Kind::ALL {
-                    let [r, g, b] = k.rgb();
-                    let on = self.kind == k && matches!(self.tool, Tool::Draw(s) if s != ShapeKind::Line);
-                    let text = RichText::new(k.label()).size(14.0);
-                    let b = egui::Button::new(text).stroke(Stroke::new(if on { 2.0 } else { 1.0 }, Color32::from_rgb(r, g, b).gamma_multiply(if on { 1.0 } else { 0.55 }))).fill(if on { Color32::from_rgb(r, g, b).gamma_multiply(0.28) } else { Color32::TRANSPARENT });
-                    if ui.add(b).clicked() {
-                        self.kind = k;
-                        if !matches!(self.tool, Tool::Draw(ShapeKind::Rect | ShapeKind::Poly)) {
-                            self.tool = Tool::Draw(ShapeKind::Rect);
-                        }
-                        self.draft.clear();
-                        self.selected = None;
+        let ctx = ui.ctx().clone();
+        let w = ui.available_width();
+        let (facade, first) = self.doc.as_ref().map_or((true, false), |d| (d.p.items.iter().any(|i| i.kind == Kind::Facade && i.shape != ShapeKind::Line), d.p.items.iter().all(|i| i.kind == Kind::Facade)));
+        title(ui, if first { tr("Trova o disegna gli elementi", "Find or draw the elements") } else { tr("Elementi", "Elements") }, tr("Il programma cerca finestre, porte e balconi: tu controlli e aggiungi quello che manca.", "The program looks for windows, doors and balconies: you check and add what is missing."));
+        if !facade && icon_button(ui, icons::K_FACADE, tr("Il rettangolo è tutta la facciata", "The rectangle is the whole facade"), false, true, w).clicked() && let Some(d) = &mut self.doc && let Some(q) = d.p.plane {
+            d.p.items.push(project::Item { kind: Kind::Facade, name: d.p.next_name(Kind::Facade, ShapeKind::Rect), shape: ShapeKind::Rect, pts: q.to_vec(), depth: 0.0 });
+            self.kind = Kind::Window;
+            self.tool = Tool::Select;
+        }
+        if icon_button(ui, icons::WAND, if first { tr("Trova gli elementi", "Find elements") } else { tr("Trova altri elementi", "Find more elements") }, first, true, w).clicked() {
+            self.recognise(&ctx);
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for k in Kind::ALL {
+                let [r, g, b] = k.rgb();
+                let on = self.kind == k && matches!(self.tool, Tool::Draw(s) if s != ShapeKind::Line);
+                if style::tile(ui, kind_icon(k), kind_short(k), Color32::from_rgb(r, g, b), on, (w - 10.0) / 6.0).on_hover_text(k.label()).clicked() {
+                    self.kind = k;
+                    if !matches!(self.tool, Tool::Draw(ShapeKind::Rect | ShapeKind::Poly)) {
+                        self.tool = Tool::Draw(ShapeKind::Rect);
                     }
+                    self.draft.clear();
+                    self.selected = None;
                 }
-            });
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                for (t, l) in [
-                    (Tool::Select, tr("Scegli e sposta", "Select and move")),
-                    (Tool::Draw(ShapeKind::Rect), tr("Rettangolo", "Rectangle")),
-                    (Tool::Draw(ShapeKind::Poly), tr("Poligono", "Polygon")),
-                    (Tool::Draw(ShapeKind::Line), tr("Distanza", "Distance")),
+            }
+        });
+        egui::Frame::new().fill(p.raised).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(3)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (t, i, l) in [
+                    (Tool::Select, icons::MOVE, tr("Sposta", "Move")),
+                    (Tool::Draw(ShapeKind::Rect), icons::RECT, tr("Rettangolo", "Rectangle")),
+                    (Tool::Draw(ShapeKind::Poly), icons::POLY, tr("Poligono", "Polygon")),
+                    (Tool::Draw(ShapeKind::Line), icons::LINE, tr("Distanza", "Distance")),
                 ] {
-                    if ui.selectable_label(self.tool == t, l).clicked() {
+                    if style::tile(ui, i, l, p.text, self.tool == t, (w - 12.0) / 4.0).clicked() {
                         self.tool = t;
                         self.draft.clear();
                     }
                 }
             });
-            weak(ui, match self.tool {
-                Tool::Draw(ShapeKind::Poly) => tr("Fai clic su ogni vertice; chiudi tornando sul primo o con Invio.", "Click each vertex; close on the first one or press Enter."),
-                Tool::Draw(ShapeKind::Line) => tr("Fai clic sui due estremi.", "Click the two ends."),
-                Tool::Draw(_) => tr("Fai clic su due angoli opposti.", "Click two opposite corners."),
-                _ => tr("Fai clic su un elemento per modificarlo, trascinalo per spostarlo.", "Click an element to edit it, drag it to move it."),
-            });
+        });
+        weak(ui, match self.tool {
+            Tool::Draw(ShapeKind::Poly) => format!("{}: {}", self.kind.label(), tr("fai clic su ogni vertice; chiudi tornando sul primo o con Invio.", "click each vertex; close on the first one or press Enter.")),
+            Tool::Draw(ShapeKind::Line) => tr("Fai clic sui due estremi.", "Click the two ends.").into(),
+            Tool::Draw(_) => format!("{}: {}", self.kind.label(), tr("fai clic su due angoli opposti.", "click two opposite corners.")),
+            _ => tr("Fai clic su un elemento per modificarlo, trascinalo per spostarlo.", "Click an element to edit it, drag it to move it.").to_string(),
         });
         ui.add_space(4.0);
         let plane = self.plane();
@@ -372,10 +373,37 @@ impl App {
             _ => {}
         }
         self.item_list(ui);
-        ui.add_space(6.0);
-        if primary_button(ui, tr("Vedi i risultati", "See the results"), self.enabled(Step::Results), 320.0).clicked() {
-            self.go(Step::Results);
+    }
+
+    fn proposal_panel(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let w = ui.available_width();
+        let l: Vec<Kind> = self.proposals.iter().flatten().filter(|q| q.score >= self.threshold && !q.removed).map(|q| q.item.kind).collect();
+        title(ui, tr("Controlla le proposte", "Check the proposals"), tr("Fai clic sulla foto per togliere un elemento o rimetterlo. I bordi si correggono dopo averli aggiunti.", "Click the photo to remove an element or put it back. You can adjust the edges after adding them."));
+        for k in Kind::ALL {
+            let n = l.iter().filter(|x| **x == k).count();
+            if n > 0 {
+                let [r, g, b] = k.rgb();
+                ui.horizontal(|ui| {
+                    let (q, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
+                    style::paint_icon(ui.painter(), kind_icon(k), q, Color32::from_rgb(r, g, b));
+                    ui.label(RichText::new(format!("{n} {}", if n == 1 { k.label() } else { k.plural() }.to_lowercase())).size(17.0));
+                });
+            }
         }
+        if l.is_empty() {
+            note(ui, p.info, tr("Nessun elemento con questa sicurezza: sposta il cursore verso destra.", "No elements this certain: move the slider to the right."));
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new(tr("Quanti proporne", "How many to propose")).strong());
+        ui.spacing_mut().slider_width = w - 12.0;
+        let mut v = detect::MAX_SCORE + detect::MIN_SCORE - self.threshold;
+        ui.add(egui::Slider::new(&mut v, detect::MIN_SCORE..=detect::MAX_SCORE).show_value(false));
+        self.threshold = detect::MAX_SCORE + detect::MIN_SCORE - v;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr("Solo i più sicuri", "Only the surest")).size(13.0).color(p.weak));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(tr("Anche i dubbi", "Doubtful ones too")).size(13.0).color(p.weak)));
+        });
     }
 
     fn item_list(&mut self, ui: &mut egui::Ui) {
@@ -388,19 +416,19 @@ impl App {
         let mut pick = None;
         card(ui, None, |ui| {
             for (i, it) in d.p.items.iter().enumerate() {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), egui::Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), egui::Sense::click());
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &it.name));
                 if self.selected == Some(i) || resp.hovered() {
                     ui.painter().rect_filled(rect.expand2(Vec2::new(6.0, 0.0)), CornerRadius::same(6), if self.selected == Some(i) { p.accent_soft } else { p.card_border });
                 }
                 let [r, g, b] = it.kind.rgb();
-                ui.painter().circle_filled(rect.left_center() + Vec2::new(6.0, 0.0), 5.0, Color32::from_rgb(r, g, b));
+                style::paint_icon(ui.painter(), kind_icon(it.kind), egui::Rect::from_center_size(rect.left_center() + Vec2::new(8.0, 0.0), Vec2::splat(17.0)), Color32::from_rgb(r, g, b));
                 let v = d.p.measure(&pl, it).map_or("–".into(), |m| export::short(it, &m));
                 let vg = ui.painter().layout_no_wrap(v, egui::FontId::proportional(13.5), p.weak);
                 let vx = rect.right() - vg.size().x;
                 let clip = egui::Rect::from_min_max(rect.min, egui::pos2(vx - 6.0, rect.max.y));
-                ui.painter().with_clip_rect(clip.intersect(ui.clip_rect())).text(rect.left_center() + Vec2::new(18.0, 0.0), egui::Align2::LEFT_CENTER, &it.name, egui::FontId::proportional(14.0), p.text);
+                ui.painter().with_clip_rect(clip.intersect(ui.clip_rect())).text(rect.left_center() + Vec2::new(24.0, 0.0), egui::Align2::LEFT_CENTER, &it.name, egui::FontId::proportional(14.0), p.text);
                 ui.painter().galley(egui::pos2(vx, rect.center().y - vg.size().y / 2.0), vg, p.weak);
                 if resp.clicked() {
                     pick = Some(i);
@@ -418,13 +446,14 @@ impl App {
         let p = pal(ui);
         let Some(pl) = self.plane() else { return };
         ui.label(RichText::new(tr("Risultati", "Results")).size(20.0).strong());
-        let mut out: Option<Result<String, String>> = None;
         {
             let Some(d) = &mut self.doc else { return };
             let t = d.p.totals(&pl);
-            card(ui, Some(p.accent), |ui| {
+            {
                 ui.label(RichText::new(tr("Superficie netta", "Net area")).color(p.weak));
-                ui.label(RichText::new(format!("{} m²", num(t.net, 2))).size(32.0).strong().color(p.accent));
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 66.0), egui::Sense::hover());
+                ui.painter().text(r.center() - Vec2::new(0.0, 12.0), egui::Align2::CENTER_CENTER, format!("{} m²", num(t.net, 2)), egui::FontId::proportional(38.0), p.text);
+                style::quota(ui.painter(), egui::pos2(r.left() + 5.0, r.bottom() - 10.0), egui::pos2(r.right() - 5.0, r.bottom() - 10.0), p.accent, false, [true; 2]);
                 let row = |ui: &mut egui::Ui, k: String, v: f64| {
                     ui.horizontal(|ui| {
                         ui.label(k);
@@ -436,7 +465,7 @@ impl App {
                 if t.deducted != t.openings {
                     row(ui, tr("Aperture totali", "All openings").into(), t.openings);
                 }
-            });
+            }
             if t.gross == 0.0 {
                 note(ui, p.warn, tr("Manca la facciata: disegnala per avere la superficie netta.", "There is no facade yet: draw it to get the net area."));
             }
@@ -459,39 +488,57 @@ impl App {
                     });
                 }
             });
-            ui.add_space(4.0);
-            ui.label(RichText::new(tr("Esporta", "Export")).size(17.0));
-            let name = d.p.name.clone();
-            let save = |ext: &str, label: &str, make: &mut dyn FnMut() -> Result<Vec<u8>, String>| {
-                save_dialog(&name, ext, label).map(|f| {
-                    make().and_then(|b| std::fs::write(&f, b).map_err(|e| e.to_string())).map(|_| format!("{} {}", tr("Salvato:", "Saved:"), f.display()))
-                })
-            };
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("DXF").on_hover_text(tr("Per AutoCAD e simili, in metri, un layer per tipo", "For AutoCAD and similar, in metres, one layer per type")).clicked() {
-                    out = save("dxf", "DXF", &mut || Ok(export::dxf(&d.p, &pl).into_bytes()));
-                }
-                if ui.button("PDF").on_hover_text(tr("Scheda con foto raddrizzata e tabella", "Sheet with straightened photo and table")).clicked() {
-                    out = save("pdf", "PDF", &mut || export::pdf(&d.p, &pl, &d.photo));
-                }
-                if ui.button("CSV").on_hover_text(tr("Per Excel e LibreOffice", "For Excel and LibreOffice")).clicked() {
-                    out = save("csv", "CSV", &mut || Ok(export::csv(&d.p, &pl).into_bytes()));
-                }
-                if ui.button("PNG").on_hover_text(tr("Fotopiano: la facciata raddrizzata", "Photoplan: the straightened facade")).clicked()
-                    && let Some(e) = rectify::items_extent(&d.p, &pl)
-                    && let Some(f) = save_dialog(&d.p.name, "png", "PNG")
-                {
-                    let r = rectify::render(&d.photo.rgb, &d.p, &pl, e, 6000);
-                    // Il lato in metri serve per mettere in scala l'immagine nel CAD.
-                    let w = num(r.img.width() as f64 * r.mpp, 3);
-                    out = Some(r.img.save(&f).map(|_| format!("{} {w} m", tr("Fotopiano salvato. Larghezza reale dell'immagine:", "Photoplan saved. Real width of the image:"))).map_err(|e| e.to_string()));
-                }
-            });
+        }
+        ui.add_space(4.0);
+        self.item_list(ui);
+    }
+
+    fn export_menu(&mut self, ui: &mut egui::Ui) {
+        let Some(pl) = self.plane() else { return };
+        let Some(d) = &self.doc else { return };
+        let save = |ext: &str, make: &dyn Fn() -> Result<Vec<u8>, String>| {
+            save_dialog(&d.p.name, ext, &ext.to_uppercase()).map(|f| make().and_then(|b| std::fs::write(&f, b).map_err(|e| e.to_string())).map(|_| format!("{} {}", tr("Salvato:", "Saved:"), f.display())))
+        };
+        let mut out: Option<Result<String, String>> = None;
+        if menu_item(ui, icons::SHEET, "PDF", tr("scheda con foto e tabella", "sheet with photo and table")) {
+            out = save("pdf", &|| export::pdf(&d.p, &pl, &d.photo));
+        }
+        if menu_item(ui, icons::DRAWING, "DXF", tr("per AutoCAD, in metri", "for AutoCAD, in metres")) {
+            out = save("dxf", &|| Ok(export::dxf(&d.p, &pl).into_bytes()));
+        }
+        if menu_item(ui, icons::TABLE, "CSV", tr("tabella per Excel", "table for Excel")) {
+            out = save("csv", &|| Ok(export::csv(&d.p, &pl).into_bytes()));
+        }
+        if menu_item(ui, icons::GALLERY, "PNG", tr("foto raddrizzata", "straightened photo"))
+            && let Some(e) = rectify::items_extent(&d.p, &pl)
+            && let Some(f) = save_dialog(&d.p.name, "png", "PNG")
+        {
+            let r = rectify::render(&d.photo.rgb, &d.p, &pl, e, 6000);
+            // Il lato in metri serve per mettere in scala l'immagine nel CAD.
+            let w = num(r.img.width() as f64 * r.mpp, 3);
+            out = Some(r.img.save(&f).map(|_| format!("{} {w} m", tr("Fotopiano salvato. Larghezza reale dell'immagine:", "Photoplan saved. Real width of the image:"))).map_err(|e| e.to_string()));
         }
         if let Some(r) = out {
             self.result(r);
         }
-        ui.add_space(4.0);
-        self.item_list(ui);
+    }
+}
+
+fn kind_icon(k: Kind) -> icons::Icon {
+    match k {
+        Kind::Facade => icons::K_FACADE,
+        Kind::Window => icons::K_WINDOW,
+        Kind::Door => icons::K_DOOR,
+        Kind::Opening => icons::K_OPENING,
+        Kind::Balcony => icons::K_BALCONY,
+        Kind::Detail => icons::K_DETAIL,
+    }
+}
+
+fn kind_short(k: Kind) -> &'static str {
+    match k {
+        Kind::Opening => tr("Apertura", "Opening"),
+        Kind::Detail => tr("Altro", "Other"),
+        _ => k.label(),
     }
 }
