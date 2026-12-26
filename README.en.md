@@ -4,7 +4,7 @@
 
 <p align="center"><a href="README.md">Italiano</a> · <b>English</b></p>
 
-**Measure the size and area of a building facade from a photo**, on Windows, macOS and Linux. There is an [Android version](https://github.com/marcogiannini/boxmisura-android) too, and projects open on both.
+**Photograph a facade, type two lengths and get all the others.** BoxMisura straightens the photo, finds windows, doors and balconies and works out gross and net areas. It runs on Windows, macOS and Linux, without the internet. There is an [Android version](https://github.com/marcogiannini/boxmisura-android) too, and projects open on both.
 
 By **Marco Giannini** – [Marco's Box](https://www.marcosbox.com)
 
