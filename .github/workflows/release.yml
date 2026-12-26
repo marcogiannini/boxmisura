@@ -164,7 +164,7 @@ jobs:
   macos:
     name: macOS (zip e dmg, Intel + Apple Silicon)
     needs: [version, test]
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
