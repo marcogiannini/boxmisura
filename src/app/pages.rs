@@ -116,11 +116,13 @@ impl App {
             card(ui, None, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(tr("Progetto aperto", "Open project"));
-                    ui.add(egui::TextEdit::singleline(&mut d.p.name).desired_width(240.0).margin(Margin::symmetric(8, 6)));
+                    ui.add(egui::TextEdit::singleline(&mut d.info.title).desired_width(240.0).margin(Margin::symmetric(8, 6)));
                     go = ui.button(tr("Continua", "Continue")).clicked();
                 });
                 let f = d.p.focal35.map_or(tr("focale non indicata nella foto", "focal length not in the photo").to_string(), |f| format!("{} {f:.0} mm", tr("focale equivalente", "equivalent focal length")));
-                weak(ui, format!("{} × {} px, {f}", d.p.width, d.p.height));
+                let n = d.sheets.len();
+                let sheets = if n > 1 { format!("{n} {}, ", tr("prospetti", "elevations")) } else { String::new() };
+                weak(ui, format!("{sheets}{} × {} px, {f}", d.p.width, d.p.height));
             });
         }
         if go {
@@ -206,6 +208,9 @@ fn guide(ui: &mut egui::Ui) {
         (tr("Elementi", "Elements"), tr("Premi «Trova gli elementi»: il programma propone finestre, porte e balconi. Togli quelli sbagliati con un clic, poi aggiungi a mano quello che manca.", "Press “Find elements”: the program proposes windows, doors and balconies. Remove wrong ones with a click, then add by hand what is missing.")),
         (tr("Risultati", "Results"), tr("Superficie lorda, aperture e superficie netta. Puoi non detrarre le aperture piccole (vuoto per pieno) ed esportare in PDF, DXF, CSV e PNG.", "Gross area, openings and net area. You can leave small openings in the count, and export to PDF, DXF, CSV and PNG.")),
         (tr("Balconi e parti sporgenti", "Balconies and projecting parts"), tr("Ciò che sporge appare più grande del vero. Scegli l'elemento, scrivi di quanto sporge e la distanza da cui hai scattato: il programma corregge la misura.", "Anything that stands out looks larger than it is. Select the element, type how far it projects and the distance you shot from: the program corrects the size.")),
+        (tr("Più prospetti", "More elevations"), tr("Un edificio ha più lati: aggiungi una foto per ciascuno. Si scelgono dal menu in cima ai comandi, rinominarli o aggiungerne altri. I totali si sommano.", "A building has several sides: add a photo for each one. Use the menu above the controls to choose, rename or add them. The totals are summed.")),
+        (tr("Finestre tutte uguali", "Identical windows"), tr("Disegnane una, premi «Ripeti in fila» e scegli quante copie vuoi di fianco e sopra o sotto, con il passo in metri.", "Draw one, press “Repeat in rows” and choose how many copies you want alongside, above or below, with the spacing in metres.")),
+        (tr("Computo e PDF", "Costs and PDF"), tr("Nei risultati aggiungi le lavorazioni con i tuoi prezzi: le quantità arrivano dalle misure, spallette comprese. Il PDF contiene foto, disegno quotato in scala, tabelle e computo, con il nome e il logo del tuo studio.", "In the results, add the jobs with your own prices: the quantities come from the measurements, reveals included. The PDF has the photo, a dimensioned scale drawing, tables and costs, with your practice name and logo.")),
         (tr("Mouse e tastiera", "Mouse and keyboard"), tr("Rotellina per ingrandire, trascina lo sfondo per spostarti. Ctrl+Z annulla, Ctrl+D duplica, Canc elimina, Ctrl+S salva.", "Wheel to zoom, drag the background to move. Ctrl+Z undoes, Ctrl+D duplicates, Del deletes, Ctrl+S saves.")),
     ] {
         head(ui, t);

@@ -100,7 +100,8 @@ impl App {
     fn add_item(&mut self, shape: ShapeKind, pts: Vec<P>) {
         let kind = self.kind;
         let Some(d) = &mut self.doc else { return };
-        d.p.items.push(project::Item { kind, name: d.p.next_name(kind, shape), shape, pts, depth: 0.0 });
+        let name = d.p.next_name(kind, shape);
+        d.p.items.push(project::Item { kind, name, shape, pts, depth: 0.0 });
         self.selected = Some(d.p.items.len() - 1);
         // Dopo la facciata di solito si passa alle finestre.
         if kind == Kind::Facade && shape != ShapeKind::Line {
@@ -504,6 +505,19 @@ impl App {
             let mk = |s: Stroke| if it.shape == ShapeKind::Line { Shape::line(pts.clone(), s) } else { Shape::closed_line(pts.clone(), s) };
             painter.add(mk(Stroke::new(w + 2.0, Color32::from_black_alpha(100))));
             painter.add(mk(Stroke::new(w, c)));
+        }
+        // Anteprima delle copie: solo il contorno, tratteggiato.
+        if let (Some(q), Some(pl)) = (&self.repeat, &map.plane) {
+            for it in q.items(&d.p, pl) {
+                let [r, g, b] = it.kind.rgb();
+                let pts = map.line(&it.pts, it.shape != ShapeKind::Line);
+                let mut closed = pts.clone();
+                if it.shape != ShapeKind::Line {
+                    closed.extend(pts.first());
+                }
+                painter.add(Shape::line(closed.clone(), Stroke::new(3.5, Color32::from_black_alpha(120))));
+                painter.extend(Shape::dashed_line(&closed, Stroke::new(2.0, Color32::from_rgb(r, g, b)), 7.0, 4.0));
+            }
         }
         for &i in &order {
             let it = &d.p.items[i];

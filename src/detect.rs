@@ -218,7 +218,7 @@ mod tests {
     /// Sulla facciata di esempio deve ritrovare quasi tutti gli elementi disegnati, senza inventarne.
     #[test]
     fn finds_the_example() {
-        let (mut p, photo) = Project::load(include_bytes!("../assets/esempio.boxmisura")).unwrap();
+        let (mut p, photo) = crate::project::load(include_bytes!("../assets/esempio.boxmisura")).unwrap().1.remove(0);
         let pl = p.solve().unwrap();
         let real: Vec<_> = p.items.iter().filter(|i| i.kind != Kind::Facade).cloned().collect();
         p.items.retain(|i| i.kind == Kind::Facade);

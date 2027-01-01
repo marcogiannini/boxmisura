@@ -1,5 +1,6 @@
-//! Il progetto: foto, piano, misure note ed elementi. Il file `.boxmisura` è uno zip con
-//! `project.json` e la foto originale, uguale su computer e su Android.
+//! Il progetto: uno o più prospetti, ciascuno con foto, piano, misure note ed elementi, più i dati
+//! comuni (committente, computo). Il file `.boxmisura` è uno zip con `project.json` e le foto
+//! originali, uguale su computer e su Android.
 
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -105,12 +106,97 @@ pub struct Project {
     /// Le aperture più piccole di questa superficie non si detraggono (vuoto per pieno).
     #[serde(default)]
     pub min_opening: f64,
+    /// Profondità delle spallette in metri: 0 = non si contano.
+    #[serde(default)]
+    pub reveal: f64,
     #[serde(default)]
     pub plane: Option<[P; 4]>,
     #[serde(default)]
     pub refs: Vec<Ref>,
     #[serde(default)]
     pub items: Vec<Item>,
+}
+
+/// A quale quantità si applica il prezzo di una voce del computo.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Basis {
+    Net,
+    NetReveals,
+    Gross,
+    Openings,
+    Reveals,
+    Edges,
+    Count,
+}
+
+impl Basis {
+    pub const ALL: [Basis; 7] = [Basis::Net, Basis::NetReveals, Basis::Gross, Basis::Openings, Basis::Reveals, Basis::Edges, Basis::Count];
+    pub fn label(self) -> &'static str {
+        match self {
+            Basis::Net => tr("Superficie netta", "Net area"),
+            Basis::NetReveals => tr("Netta + spallette", "Net + reveals"),
+            Basis::Gross => tr("Superficie lorda", "Gross area"),
+            Basis::Openings => tr("Area delle aperture", "Area of openings"),
+            Basis::Reveals => tr("Spallette", "Reveals"),
+            Basis::Edges => tr("Contorno delle aperture", "Outline of openings"),
+            Basis::Count => tr("Numero di aperture", "Number of openings"),
+        }
+    }
+    pub fn unit(self) -> &'static str {
+        match self {
+            Basis::Edges => "m",
+            Basis::Count => tr("n.", "no."),
+            _ => "m²",
+        }
+    }
+    pub fn of(self, t: &Totals) -> f64 {
+        match self {
+            Basis::Net => t.net,
+            Basis::NetReveals => t.net + t.reveals,
+            Basis::Gross => t.gross,
+            Basis::Openings => t.openings,
+            Basis::Reveals => t.reveals,
+            Basis::Edges => t.edges,
+            Basis::Count => t.count as f64,
+        }
+    }
+}
+
+/// Voce del computo: il prezzo è quello scritto da chi usa il programma.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+pub struct Cost {
+    pub name: String,
+    pub basis: Basis,
+    pub price: f64,
+}
+
+/// Dati comuni a tutti i prospetti.
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize, Debug)]
+pub struct Info {
+    /// Nel file è il campo `name` del primo prospetto, come nelle versioni con un prospetto solo.
+    #[serde(skip)]
+    pub title: String,
+    #[serde(default)]
+    pub client: String,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub costs: Vec<Cost>,
+}
+
+/// `project.json`: il primo prospetto resta al livello principale, così un progetto con un solo
+/// prospetto si apre anche con le versioni precedenti.
+#[derive(Serialize, Deserialize)]
+struct File {
+    #[serde(flatten)]
+    first: Project,
+    #[serde(default)]
+    sheet: String,
+    #[serde(flatten)]
+    info: Info,
+    #[serde(default)]
+    more: Vec<Project>,
 }
 
 /// Misure di un elemento, in metri.
@@ -131,9 +217,28 @@ pub struct Totals {
     pub openings: f64,
     pub deducted: f64,
     pub net: f64,
+    /// Spallette e architravi delle aperture detratte.
+    pub reveals: f64,
+    /// Contorno di tutte le aperture, in metri.
+    pub edges: f64,
+    pub count: usize,
     /// Aperture il cui centro non cade in nessuna facciata.
     pub outside: usize,
     pub by_kind: Vec<(Kind, usize, f64)>,
+}
+
+impl Totals {
+    /// Aggiunge un altro prospetto.
+    pub fn add(&mut self, o: &Totals) {
+        self.gross += o.gross;
+        self.openings += o.openings;
+        self.deducted += o.deducted;
+        self.net += o.net;
+        self.reveals += o.reveals;
+        self.edges += o.edges;
+        self.count += o.count;
+        self.outside += o.outside;
+    }
 }
 
 /// Foto originale: i byte del file (salvati nel progetto) e i pixel già orientati.
@@ -178,6 +283,7 @@ impl Project {
             lens: 0.0,
             distance: 0.0,
             min_opening: 0.0,
+            reveal: 0.0,
             plane: None,
             refs: vec![],
             items: vec![],
@@ -232,8 +338,12 @@ impl Project {
                 t.gross += m.area;
             } else if it.kind.is_opening() {
                 t.openings += m.area;
+                t.edges += m.length;
+                t.count += 1;
                 if m.area >= self.min_opening {
                     t.deducted += m.area;
+                    // Due spallette e l'architrave. Con il vuoto per pieno le aperture non detratte le compensano già.
+                    t.reveals += (m.length - m.width).max(0.0) * self.reveal;
                 }
                 let c = geom::centroid(&m.pts);
                 if !all.iter().any(|(f, fm)| f.kind == Kind::Facade && geom::contains(&fm.pts, c)) {
@@ -251,30 +361,121 @@ impl Project {
         (1..).map(|n| format!("{base} {n}")).find(|s| self.items.iter().all(|i| i.name != *s)).unwrap_or_default()
     }
 
-    pub fn save(&self, photo: &[u8], path: &Path) -> Result<(), String> {
-        let err = |e: &dyn std::fmt::Display| e.to_string();
-        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let o = zip::write::SimpleFileOptions::default();
-        z.start_file("project.json", o).map_err(|e| err(&e))?;
-        z.write_all(&serde_json::to_vec_pretty(self).map_err(|e| err(&e))?).map_err(|e| err(&e))?;
-        z.start_file(self.photo.as_str(), o.compression_method(zip::CompressionMethod::Stored)).map_err(|e| err(&e))?;
-        z.write_all(photo).map_err(|e| err(&e))?;
-        let data = z.finish().map_err(|e| err(&e))?.into_inner();
-        // Prima un file temporaneo: se qualcosa va storto, il progetto precedente resta intatto.
-        let tmp = path.with_extension("boxmisura-tmp");
-        std::fs::write(&tmp, data).map_err(|e| err(&e))?;
-        std::fs::rename(&tmp, path).map_err(|e| err(&e))
+    /// Copie dell'elemento su righe e colonne: `n` copie nella direzione indicata dal segno del passo (metri).
+    /// Salta quelle che uscirebbero dalla foto o coprirebbero un elemento dello stesso tipo già presente.
+    pub fn repeat(&self, plane: &Plane, index: usize, (nx, dx): (u32, f64), (ny, dy): (u32, f64)) -> Vec<Item> {
+        let Some(it) = self.items.get(index) else { return vec![] };
+        let metric = |i: &Item| i.pts.iter().map(|p| plane.to_metric(*p)).collect::<Option<Vec<P>>>();
+        let Some(m) = metric(it) else { return vec![] };
+        let bounds = |v: &[P]| v.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+        let mut taken: Vec<[f64; 4]> = self.items.iter().filter(|i| i.kind == it.kind && i.shape == it.shape).filter_map(metric).map(|v| bounds(&v)).collect();
+        let (w, h) = (self.width as f64, self.height as f64);
+        let mut out = vec![];
+        for r in 0..=ny {
+            for c in 0..=nx {
+                if (r, c) == (0, 0) || (c > 0 && dx == 0.0) || (r > 0 && dy == 0.0) {
+                    continue;
+                }
+                let moved: Vec<P> = m.iter().map(|p| [p[0] + dx * c as f64, p[1] + dy * r as f64]).collect();
+                let b = bounds(&moved);
+                let covers = |t: &[f64; 4]| {
+                    let i = (b[2].min(t[2]) - b[0].max(t[0])).max(0.0) * (b[3].min(t[3]) - b[1].max(t[1])).max(0.0);
+                    i > 0.3 * ((b[2] - b[0]) * (b[3] - b[1])).min((t[2] - t[0]) * (t[3] - t[1]))
+                };
+                if it.shape != ShapeKind::Line && taken.iter().any(covers) {
+                    continue;
+                }
+                let Some(pts) = moved.iter().map(|p| plane.to_photo(*p)).collect::<Option<Vec<P>>>() else { continue };
+                if pts.iter().any(|p| p[0] < 0.0 || p[1] < 0.0 || p[0] > w || p[1] > h) {
+                    continue;
+                }
+                taken.push(b);
+                out.push(Item { pts, ..it.clone() });
+            }
+        }
+        out
     }
 
-    pub fn load(data: &[u8]) -> Result<(Project, Photo), String> {
-        let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", tr("Progetto non valido", "Invalid project"));
-        let mut z = zip::ZipArchive::new(Cursor::new(data)).map_err(|e| bad(&e))?;
-        let mut json = String::new();
-        z.by_name("project.json").map_err(|e| bad(&e))?.take(20 << 20).read_to_string(&mut json).map_err(|e| bad(&e))?;
-        let mut p: Project = serde_json::from_str(&json).map_err(|e| bad(&e))?;
-        if p.format > 1 {
-            return Err(tr("Il progetto è stato creato con una versione più recente di BoxMisura.", "This project was created with a newer version of BoxMisura.").into());
+    /// Passo consigliato per le copie: la distanza dall'elemento uguale più vicino, in riga e in colonna.
+    pub fn pitch(&self, plane: &Plane, index: usize) -> Option<(f64, f64)> {
+        let it = self.items.get(index)?;
+        let (m, c) = (self.measure(plane, it)?, self.center(plane, it)?);
+        let (mut dx, mut dy) = (None::<f64>, None::<f64>);
+        for (i, o) in self.items.iter().enumerate() {
+            if i == index || o.kind != it.kind || o.shape != it.shape {
+                continue;
+            }
+            let Some(q) = self.center(plane, o) else { continue };
+            let (x, y) = ((q[0] - c[0]).abs(), (q[1] - c[1]).abs());
+            if y < m.height * 0.5 && x > m.width * 0.8 {
+                dx = Some(dx.map_or(x, |v| v.min(x)));
+            }
+            if x < m.width * 0.5 && y > m.height * 0.8 {
+                dy = Some(dy.map_or(y, |v| v.min(y)));
+            }
         }
+        let cm = |v: f64| (v * 100.0).round() / 100.0;
+        Some((cm(dx.unwrap_or((m.width * 2.0).max(0.2))), cm(dy.unwrap_or((m.height * 2.0).max(0.2)))))
+    }
+
+    fn center(&self, plane: &Plane, it: &Item) -> Option<P> {
+        Some(geom::centroid(&it.pts.iter().map(|p| plane.to_metric(*p)).collect::<Option<Vec<P>>>()?))
+    }
+}
+
+pub fn default_sheet(n: usize) -> String {
+    format!("{} {n}", tr("Prospetto", "Elevation"))
+}
+
+pub fn save(info: &Info, sheets: &[(&Project, &[u8])], path: &Path) -> Result<(), String> {
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    let format = if sheets.len() > 1 { 2 } else { 1 };
+    // Ogni foto ha un nome diverso dentro lo zip.
+    let mut all: Vec<Project> = sheets
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| {
+            let ext = p.photo.rsplit('.').next().unwrap_or("jpg");
+            Project { format, photo: if i == 0 { format!("photo.{ext}") } else { format!("photo-{}.{ext}", i + 1) }, ..(*p).clone() }
+        })
+        .collect();
+    let names: Vec<String> = all.iter().map(|p| p.photo.clone()).collect();
+    if all.is_empty() {
+        return Err("0".into());
+    }
+    let mut first = all.remove(0);
+    let sheet = std::mem::replace(&mut first.name, info.title.clone());
+    let file = File { first, sheet, info: info.clone(), more: all };
+    let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let o = zip::write::SimpleFileOptions::default();
+    z.start_file("project.json", o).map_err(|e| err(&e))?;
+    z.write_all(&serde_json::to_vec_pretty(&file).map_err(|e| err(&e))?).map_err(|e| err(&e))?;
+    for (n, (_, bytes)) in names.iter().zip(sheets) {
+        z.start_file(n.as_str(), o.compression_method(zip::CompressionMethod::Stored)).map_err(|e| err(&e))?;
+        z.write_all(bytes).map_err(|e| err(&e))?;
+    }
+    let data = z.finish().map_err(|e| err(&e))?.into_inner();
+    // Prima un file temporaneo: se qualcosa va storto, il progetto precedente resta intatto.
+    let tmp = path.with_extension("boxmisura-tmp");
+    std::fs::write(&tmp, data).map_err(|e| err(&e))?;
+    std::fs::rename(&tmp, path).map_err(|e| err(&e))
+}
+
+pub fn load(data: &[u8]) -> Result<(Info, Vec<(Project, Photo)>), String> {
+    let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", tr("Progetto non valido", "Invalid project"));
+    let mut z = zip::ZipArchive::new(Cursor::new(data)).map_err(|e| bad(&e))?;
+    let mut json = String::new();
+    z.by_name("project.json").map_err(|e| bad(&e))?.take(20 << 20).read_to_string(&mut json).map_err(|e| bad(&e))?;
+    // La versione si legge per prima: un formato futuro può avere campi che qui non si capiscono.
+    let format = serde_json::from_str::<serde_json::Value>(&json).map_err(|e| bad(&e))?["format"].as_u64().unwrap_or(0);
+    if format > 2 {
+        return Err(tr("Il progetto è stato creato con una versione più recente di BoxMisura.", "This project was created with a newer version of BoxMisura.").into());
+    }
+    let File { mut first, sheet, mut info, more } = serde_json::from_str(&json).map_err(|e| bad(&e))?;
+    info.title = std::mem::replace(&mut first.name, if sheet.is_empty() { default_sheet(1) } else { sheet });
+    let mut out = vec![];
+    for mut p in std::iter::once(first).chain(more) {
+        p.format = 1;
         p.items.retain(|i| match i.shape {
             ShapeKind::Rect => i.pts.len() == 4,
             ShapeKind::Poly => i.pts.len() >= 3,
@@ -286,8 +487,9 @@ impl Project {
         if (p.width, p.height) != photo.rgb.dimensions() {
             return Err(bad(&tr("la foto non corrisponde", "the photo does not match")));
         }
-        Ok((p, photo))
+        out.push((p, photo));
     }
+    Ok((info, out))
 }
 
 #[cfg(test)]
@@ -304,7 +506,7 @@ pub mod tests {
         let c = cam();
         let q = [[0.0, 0.0], [10.0, 0.0], [10.0, 8.0], [0.0, 8.0]].map(|p| c.shot(p, 0.0));
         Project {
-            format: 1, name: "Prova è".into(), photo: "photo.png".into(), width: 4000, height: 3000, focal35: None, lens: 0.0, distance: 0.0, min_opening: 0.0,
+            format: 1, name: "Prova è".into(), photo: "photo.png".into(), width: 4000, height: 3000, focal35: None, lens: 0.0, distance: 0.0, min_opening: 0.0, reveal: 0.0,
             plane: Some(q),
             refs: vec![Ref { a: q[0], b: q[1], len: 10.0 }, Ref { a: q[1], b: q[2], len: 8.0 }],
             items: vec![
@@ -324,6 +526,24 @@ pub mod tests {
         assert!((t.gross - 80.0).abs() < 1e-6 && (t.net - (80.0 - 1.8 - 0.36 - 2.4)).abs() < 1e-6 && t.outside == 0);
         p.min_opening = 1.0;
         assert!((p.totals(&pl).net - (80.0 - 1.8 - 2.4)).abs() < 1e-6);
+        // Spallette di 20 cm: finestra 1,2 + 2×1,5 e porta 1 + 2×2,4. La finestra piccola non è detratta.
+        p.reveal = 0.2;
+        let t = p.totals(&pl);
+        assert!((t.reveals - 0.2 * (4.2 + 5.8)).abs() < 1e-6 && t.count == 3 && (t.edges - (5.4 + 2.4 + 6.8)).abs() < 1e-6);
+        assert!((Basis::NetReveals.of(&t) - t.net - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn copie_in_fila() {
+        let p = sample();
+        let pl = p.solve().unwrap();
+        // La finestra 1 (x da 1 a 2,2) si ripete ogni 3 m: a 4 m c'è già la 2, più piccola; oltre resta in foto.
+        assert_eq!(p.pitch(&pl, 1).map(|v| v.0), Some(2.7));
+        let c = p.repeat(&pl, 1, (2, 3.0), (1, 2.5));
+        assert_eq!(c.len(), 4);
+        let m = p.measure(&pl, &c[1]).unwrap();
+        assert!((m.width - 1.2).abs() < 1e-6 && (m.height - 1.5).abs() < 1e-6 && (m.pts[0][1] - m.pts[1][1]).abs() < 1e-6);
+        assert!(p.repeat(&pl, 1, (60, 3.0), (0, 1.0)).len() < 60 && p.repeat(&pl, 9, (1, 1.0), (1, 1.0)).is_empty());
     }
 
     #[test]
@@ -348,12 +568,18 @@ pub mod tests {
         let mut p = sample();
         (p.width, p.height, p.photo) = (40, 30, photo.name.clone());
         let f = std::env::temp_dir().join(format!("prova-{}.boxmisura", std::process::id()));
-        p.save(&photo.bytes, &f).unwrap();
-        let (q, ph) = Project::load(&std::fs::read(&f).unwrap()).unwrap();
+        let info = Info { title: "Casa è".into(), client: "Rossi".into(), address: "Foggia".into(), costs: vec![Cost { name: "Pittura".into(), basis: Basis::NetReveals, price: 12.5 }] };
+        save(&info, &[(&p, &photo.bytes)], &f).unwrap();
+        let one = std::fs::read(&f).unwrap();
+        let (i, l) = load(&one).unwrap();
+        assert!(i == info && l.len() == 1 && l[0].0 == p && l[0].1.rgb == photo.rgb);
+        let mut q = p.clone();
+        (q.name, q.reveal, q.photo) = ("Retro".into(), 0.25, "photo-2.png".into());
+        save(&info, &[(&p, &photo.bytes), (&q, &photo.bytes)], &f).unwrap();
+        let (i, l) = load(&std::fs::read(&f).unwrap()).unwrap();
         std::fs::remove_file(&f).ok();
-        assert_eq!(p, q);
-        assert_eq!(ph.rgb, photo.rgb);
-        assert!(Project::load(b"non uno zip").is_err());
+        assert!(i == info && l.len() == 2 && l[0].0 == p && l[1].0 == q);
+        assert!(load(b"non uno zip").is_err());
         let mut tif = Cursor::new(vec![]);
         img.write_to(&mut tif, image::ImageFormat::Tiff).unwrap();
         let t = decode(tif.into_inner()).unwrap();

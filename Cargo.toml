@@ -1,6 +1,6 @@
 [package]
 name = "boxmisura"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Misura superfici e dimensioni di una facciata a partire da una foto"
 authors = ["Marco Giannini - Marco's Box"]
