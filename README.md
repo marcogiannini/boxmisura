@@ -24,6 +24,8 @@ Creato da **Marco Giannini** – [Marco's Box](https://www.marcosbox.com) · [in
 
 **Computo:** aggiungi ponteggio, intonaco, pittura, cappotto o altre voci e scrivi i tuoi prezzi. Le quantità arrivano dalle misure.
 
+![Risultati, totale dell'edificio e computo](docs/risultati.png)
+
 Si esporta in **DXF** (metri, un layer per tipo), **PDF**, **CSV** e **PNG** (fotopiano). Il PDF contiene foto, disegno quotato in scala (1:50, 1:100…), tabelle e computo, con il nome e il logo del tuo studio.
 
 ![Disegno quotato in scala, dal PDF](docs/disegno.png)
