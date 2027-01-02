@@ -11,6 +11,18 @@ pub struct Config {
     pub light: bool,
     /// `None` = lingua del sistema.
     pub english: Option<bool>,
+    pub studio: Studio,
+}
+
+/// Intestazione dei PDF: vale per tutti i progetti.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
+#[serde(default)]
+pub struct Studio {
+    pub name: String,
+    /// Indirizzo e recapiti, una riga ciascuno.
+    pub lines: String,
+    /// Percorso dell'immagine scelta come logo.
+    pub logo: Option<PathBuf>,
 }
 
 fn path() -> Option<PathBuf> {

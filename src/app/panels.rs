@@ -4,6 +4,7 @@ use super::*;
 use crate::export;
 use crate::geom::{FocalSource, dist};
 use crate::i18n::{num, parse};
+use crate::project::{Basis, Cost, Totals};
 
 /// Campo per una misura in metri: accetta sia la virgola sia il punto.
 fn metres(ui: &mut egui::Ui, v: &mut f64, range: std::ops::RangeInclusive<f64>) -> egui::Response {
@@ -93,6 +94,16 @@ impl App {
         let second = |ui: &mut egui::Ui, l: &str| ui.add_sized([half, 44.0], egui::Button::new(l).corner_radius(CornerRadius::same(12))).clicked();
         ui.horizontal(|ui| match self.step {
             _ if self.search.is_some() => {}
+            Step::Items if self.repeat.is_some() => {
+                let n = self.plane().zip(self.doc.as_ref()).zip(self.repeat).map_or(0, |((pl, d), q)| q.items(&d.p, &pl).len());
+                if second(ui, tr("Annulla", "Cancel")) {
+                    self.repeat = None;
+                }
+                let t = if n == 1 { tr("Aggiungi 1 copia", "Add 1 copy").to_string() } else { format!("{} {n} {}", tr("Aggiungi", "Add"), tr("copie", "copies")) };
+                if primary_button(ui, &t, n > 0, rest).clicked() {
+                    self.apply_repeat();
+                }
+            }
             Step::Items if self.proposals.is_some() => {
                 let n = self.proposals.iter().flatten().filter(|q| q.score >= self.threshold && !q.removed).count();
                 if second(ui, tr("Scarta", "Discard")) {
@@ -140,7 +151,45 @@ impl App {
         });
     }
 
+    /// Scelta del prospetto: sta in cima ai comandi, perché vale per tutti i passi.
+    fn sheet_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let Some(d) = &mut self.doc else { return };
+        let (mut pick, mut add, mut remove, n) = (None, false, false, d.sheets.len());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let w = ui.available_width() - 82.0;
+            egui::ComboBox::from_id_salt("prospetto").selected_text(RichText::new(&d.p.name).strong()).width(w).truncate().show_ui(ui, |ui| {
+                for (i, s) in d.sheets.iter().enumerate() {
+                    if ui.selectable_label(i == d.cur, &s.p.name).clicked() {
+                        pick = Some(i);
+                    }
+                }
+            });
+            add = icon_only(ui, icons::PLUS, tr("Aggiungi un prospetto: la foto di un altro lato", "Add an elevation: the photo of another side"), true).clicked();
+            let more = icon_only(ui, icons::MORE, tr("Rinomina o elimina il prospetto", "Rename or delete the elevation"), true);
+            egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.set_width(270.0);
+                ui.label(tr("Nome del prospetto", "Elevation name"));
+                ui.add(egui::TextEdit::singleline(&mut d.p.name).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
+                if n > 1 {
+                    remove = menu_item(ui, icons::CLOSE, tr("Elimina il prospetto", "Delete the elevation"), "");
+                }
+            });
+        });
+        ui.add_space(8.0);
+        self.removing |= remove;
+        if add {
+            self.add_sheet(&ctx);
+        } else if let Some(i) = pick {
+            self.show_sheet(i);
+        }
+    }
+
     pub(super) fn panel(&mut self, ui: &mut egui::Ui) {
+        if self.search.is_none() && self.proposals.is_none() && self.repeat.is_none() {
+            self.sheet_bar(ui);
+        }
         match self.step {
             _ if self.search.is_some() => {
                 ui.horizontal(|ui| {
@@ -149,6 +198,7 @@ impl App {
                 });
                 weak(ui, tr("Tutto avviene su questo computer: la foto non viene inviata a nessuno.", "It all happens on this computer: the photo is not sent to anyone."));
             }
+            Step::Items if self.repeat.is_some() => self.repeat_panel(ui),
             Step::Items if self.proposals.is_some() => self.proposal_panel(ui),
             Step::Photo => {}
             Step::Plane => self.plane_panel(ui),
@@ -263,7 +313,8 @@ impl App {
         let (facade, first) = self.doc.as_ref().map_or((true, false), |d| (d.p.items.iter().any(|i| i.kind == Kind::Facade && i.shape != ShapeKind::Line), d.p.items.iter().all(|i| i.kind == Kind::Facade)));
         title(ui, if first { tr("Trova o disegna gli elementi", "Find or draw the elements") } else { tr("Elementi", "Elements") }, tr("Il programma cerca finestre, porte e balconi: tu controlli e aggiungi quello che manca.", "The program looks for windows, doors and balconies: you check and add what is missing."));
         if !facade && icon_button(ui, icons::K_FACADE, tr("Il rettangolo è tutta la facciata", "The rectangle is the whole facade"), false, true, w).clicked() && let Some(d) = &mut self.doc && let Some(q) = d.p.plane {
-            d.p.items.push(project::Item { kind: Kind::Facade, name: d.p.next_name(Kind::Facade, ShapeKind::Rect), shape: ShapeKind::Rect, pts: q.to_vec(), depth: 0.0 });
+            let name = d.p.next_name(Kind::Facade, ShapeKind::Rect);
+            d.p.items.push(project::Item { kind: Kind::Facade, name, shape: ShapeKind::Rect, pts: q.to_vec(), depth: 0.0 });
             self.kind = Kind::Window;
             self.tool = Tool::Select;
         }
@@ -311,7 +362,7 @@ impl App {
         ui.add_space(4.0);
         let plane = self.plane();
         let mut action = 0;
-        if let (Some(i), Some(d)) = (self.selected, &mut self.doc) && i < d.p.items.len() {
+        if let (Some(i), Some(d)) = (self.selected, self.doc.as_deref_mut()) && i < d.p.items.len() {
             let m = plane.as_ref().and_then(|pl| d.p.measure(pl, &d.p.items[i]));
             let it = &mut d.p.items[i];
             let [r, g, b] = it.kind.rgb();
@@ -361,6 +412,9 @@ impl App {
                     if ui.button(tr("Duplica", "Duplicate")).on_hover_text("Ctrl+D").clicked() {
                         action = 1;
                     }
+                    if ui.button(tr("Ripeti in fila", "Repeat in rows")).on_hover_text(tr("Copie uguali e allineate, su una o più file", "Identical, aligned copies in one or more rows")).clicked() {
+                        action = 3;
+                    }
                     if ui.button(RichText::new(tr("Elimina", "Delete")).color(p.crit)).on_hover_text(tr("Canc", "Del")).clicked() {
                         action = 2;
                     }
@@ -370,9 +424,45 @@ impl App {
         match action {
             1 => self.duplicate(),
             2 => self.delete_selected(),
+            3 => self.start_repeat(),
             _ => {}
         }
         self.item_list(ui);
+    }
+
+    fn repeat_panel(&mut self, ui: &mut egui::Ui) {
+        title(ui, tr("Ripeti in fila", "Repeat in rows"), tr("Copie con le stesse dimensioni, allineate all'originale. Il tratteggio sulla foto mostra dove finiscono.", "Copies with the same size, aligned with the original. The dashed outlines show where they go."));
+        let Some(q) = &mut self.repeat else { return };
+        let count = |ui: &mut egui::Ui, n: &mut u32| {
+            ui.horizontal(|ui| {
+                if icon_only(ui, icons::MINUS, tr("Una in meno", "One less"), *n > 0).clicked() {
+                    *n -= 1;
+                }
+                ui.add_sized([36.0, 30.0], egui::Label::new(RichText::new(n.to_string()).size(20.0).strong()));
+                if icon_only(ui, icons::PLUS, tr("Una in più", "One more"), *n < 60).clicked() {
+                    *n += 1;
+                }
+            });
+        };
+        for horizontal in [true, false] {
+            card(ui, None, |ui| {
+                ui.label(RichText::new(if horizontal { tr("Copie di fianco", "Copies alongside") } else { tr("File sopra o sotto", "Rows above or below") }).strong());
+                let (n, step, back) = if horizontal { (&mut q.nx, &mut q.dx, &mut q.left) } else { (&mut q.ny, &mut q.dy, &mut q.up) };
+                count(ui, n);
+                ui.add_enabled_ui(*n > 0, |ui| {
+                    ui.horizontal(|ui| {
+                        for (v, l) in if horizontal { [(false, tr("a destra", "to the right")), (true, tr("a sinistra", "to the left"))] } else { [(false, tr("in basso", "below")), (true, tr("in alto", "above"))] } {
+                            ui.selectable_value(back, v, l);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Passo", "Spacing"));
+                        metres(ui, step, 0.0..=100.0).on_hover_text(tr("Distanza tra lo stesso spigolo di due elementi vicini, non lo spazio vuoto in mezzo.", "Distance between the same edge of two neighbouring elements, not the gap between them."));
+                    });
+                });
+            });
+        }
+        weak(ui, tr("Le copie fuori dalla foto e quelle sopra un elemento dello stesso tipo non vengono aggiunte.", "Copies outside the photo or on top of an element of the same type are not added."));
     }
 
     fn proposal_panel(&mut self, ui: &mut egui::Ui) {
@@ -465,6 +555,9 @@ impl App {
                 if t.deducted != t.openings {
                     row(ui, tr("Aperture totali", "All openings").into(), t.openings);
                 }
+                if t.reveals > 0.0 {
+                    row(ui, tr("Spallette", "Reveals").into(), t.reveals);
+                }
             }
             if t.gross == 0.0 {
                 note(ui, p.warn, tr("Manca la facciata: disegnala per avere la superficie netta.", "There is no facade yet: draw it to get the net area."));
@@ -478,6 +571,8 @@ impl App {
             card(ui, None, |ui| {
                 ui.label(tr("Detrai solo le aperture da", "Only deduct openings from"));
                 number(ui, &mut d.p.min_opening, 0.0..=100.0, " m²").on_hover_text(tr("Vuoto per pieno: le aperture più piccole restano nel computo. Con 0 si detraggono tutte.", "Smaller openings stay in the count. With 0 all of them are deducted."));
+                ui.label(tr("Profondità delle spallette", "Depth of the reveals"));
+                metres(ui, &mut d.p.reveal, 0.0..=3.0).on_hover_text(tr("Lati e architrave delle aperture detratte. Con 0 non si contano.", "Sides and lintel of the deducted openings. With 0 they are not counted."));
                 ui.add_space(4.0);
                 for (k, n, a) in &t.by_kind {
                     let [r, g, b] = k.rgb();
@@ -490,28 +585,145 @@ impl App {
             });
         }
         ui.add_space(4.0);
+        self.building(ui);
+        ui.add_space(4.0);
         self.item_list(ui);
+    }
+
+    /// Totali di tutti i prospetti, computo e dati per il PDF.
+    fn building(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let Some(w) = self.work() else { return };
+        let t = w.totals();
+        let each: Vec<(String, Totals)> = w.parts.iter().map(|x| (x.p.name.clone(), x.p.totals(&x.plane))).collect();
+        let Some(d) = &mut self.doc else { return };
+        let missing = d.sheets.len() - each.len();
+        if d.sheets.len() > 1 {
+            card(ui, None, |ui| {
+                ui.label(RichText::new(tr("Tutto l'edificio", "Whole building")).strong());
+                let line = |ui: &mut egui::Ui, k: &str, v: f64, strong: bool| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let f = |t: String| if strong { RichText::new(t).strong() } else { RichText::new(t) };
+                            ui.label(f(format!("{} m²", num(v, 2))));
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(f(k.into())).truncate()));
+                        });
+                    });
+                };
+                for (n, t) in &each {
+                    line(ui, n, t.net, false);
+                }
+                line(ui, tr("Superficie netta totale", "Total net area"), t.net, true);
+                if missing > 0 {
+                    note(ui, p.warn, &if missing == 1 { tr("Un prospetto è ancora da misurare e non è nei totali.", "One elevation is still to be measured and is not in the totals.").to_string() } else { format!("{missing} {}", tr("prospetti sono ancora da misurare e non sono nei totali.", "elevations are still to be measured and are not in the totals.")) });
+                }
+            });
+        }
+        card(ui, None, |ui| {
+            ui.label(RichText::new(tr("Computo", "Cost estimate")).strong());
+            if d.info.costs.is_empty() {
+                weak(ui, tr("Aggiungi una lavorazione e scrivi il tuo prezzo: le quantità arrivano dalle misure.", "Add a job and type your own price: the quantities come from the measurements."));
+            }
+            let (rows, sum) = export::bill(&d.info, &t);
+            let mut remove = None;
+            for (i, (c, (q, a))) in d.info.costs.iter_mut().zip(rows).enumerate() {
+                ui.push_id(("voce", i), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(ui.available_width() - 60.0).margin(Margin::symmetric(8, 6)));
+                        if icon_only(ui, icons::CLOSE, tr("Togli la voce", "Remove the item"), true).clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                    egui::ComboBox::from_id_salt("base").selected_text(c.basis.label()).width(ui.available_width() - 12.0).show_ui(ui, |ui| {
+                        for b in Basis::ALL {
+                            ui.selectable_value(&mut c.basis, b, b.label());
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        number(ui, &mut c.price, 0.0..=1e6, if c.basis.unit() == "m²" { "€/m²" } else if c.basis.unit() == "m" { "€/m" } else { tr("€ l'una", "€ each") });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(format!("€ {}", export::money(a))).strong()));
+                    });
+                    weak(ui, format!("{} {}", num(q, 2), c.basis.unit()));
+                    ui.separator();
+                });
+            }
+            if let Some(i) = remove {
+                d.info.costs.remove(i);
+            }
+            if !d.info.costs.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("Totale", "Total")).strong().size(17.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(format!("€ {}", export::money(sum))).strong().size(17.0)));
+                });
+            }
+            let b = icon_button(ui, icons::PLUS, tr("Aggiungi una voce", "Add an item"), false, true, ui.available_width());
+            egui::Popup::menu(&b).show(|ui| {
+                for (n, basis, hint) in presets() {
+                    if menu_item(ui, icons::TABLE, n, hint) {
+                        d.info.costs.push(Cost { name: n.into(), basis, price: 0.0 });
+                    }
+                }
+            });
+        });
+        let before = self.config.studio.clone();
+        let studio = &mut self.config.studio;
+        card(ui, None, |ui| {
+            ui.label(RichText::new(tr("Intestazione del PDF", "PDF heading")).strong());
+            let field = |ui: &mut egui::Ui, l: &str, v: &mut String| {
+                ui.label(RichText::new(l).size(13.0).color(p.weak));
+                ui.add(egui::TextEdit::singleline(v).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
+            };
+            field(ui, tr("Titolo", "Title"), &mut d.info.title);
+            field(ui, tr("Committente", "Client"), &mut d.info.client);
+            field(ui, tr("Indirizzo dell'edificio", "Building address"), &mut d.info.address);
+            ui.add_space(6.0);
+            weak(ui, tr("Il tuo studio o la tua impresa: resta uguale in tutti i progetti.", "Your practice or company: it stays the same in every project."));
+            field(ui, tr("Nome", "Name"), &mut studio.name);
+            ui.label(RichText::new(tr("Indirizzo e recapiti", "Address and contacts")).size(13.0).color(p.weak));
+            ui.add(egui::TextEdit::multiline(&mut studio.lines).desired_rows(2).desired_width(f32::INFINITY).margin(Margin::symmetric(8, 6)));
+            ui.horizontal(|ui| {
+                if ui.button(if studio.logo.is_some() { tr("Cambia logo", "Change logo") } else { tr("Scegli il logo", "Choose a logo") }).clicked()
+                    && let Some(f) = rfd::FileDialog::new().add_filter(tr("Immagini", "Images"), IMAGES).pick_file()
+                {
+                    studio.logo = Some(f);
+                }
+                if let Some(f) = studio.logo.clone() {
+                    if ui.button(tr("Togli", "Remove")).clicked() {
+                        studio.logo = None;
+                    }
+                    if f.is_file() {
+                        ui.add(egui::Label::new(RichText::new(f.file_name().unwrap_or_default().to_string_lossy()).color(p.weak)).truncate());
+                    } else {
+                        ui.label(RichText::new(tr("File non trovato", "File not found")).color(p.warn));
+                    }
+                }
+            });
+        });
+        if self.config.studio != before {
+            self.config.save();
+        }
     }
 
     fn export_menu(&mut self, ui: &mut egui::Ui) {
         let Some(pl) = self.plane() else { return };
         let Some(d) = &self.doc else { return };
+        let Some(w) = self.work() else { return };
         let save = |ext: &str, make: &dyn Fn() -> Result<Vec<u8>, String>| {
-            save_dialog(&d.p.name, ext, &ext.to_uppercase()).map(|f| make().and_then(|b| std::fs::write(&f, b).map_err(|e| e.to_string())).map(|_| format!("{} {}", tr("Salvato:", "Saved:"), f.display())))
+            save_dialog(&d.info.title, ext, &ext.to_uppercase()).map(|f| make().and_then(|b| std::fs::write(&f, b).map_err(|e| e.to_string())).map(|_| format!("{} {}", tr("Salvato:", "Saved:"), f.display())))
         };
         let mut out: Option<Result<String, String>> = None;
-        if menu_item(ui, icons::SHEET, "PDF", tr("scheda con foto e tabella", "sheet with photo and table")) {
-            out = save("pdf", &|| export::pdf(&d.p, &pl, &d.photo));
+        if menu_item(ui, icons::SHEET, "PDF", tr("foto, disegno in scala, computo", "photo, scale drawing, costs")) {
+            out = save("pdf", &|| export::pdf(&w));
         }
         if menu_item(ui, icons::DRAWING, "DXF", tr("per AutoCAD, in metri", "for AutoCAD, in metres")) {
-            out = save("dxf", &|| Ok(export::dxf(&d.p, &pl).into_bytes()));
+            out = save("dxf", &|| Ok(export::dxf(&w).into_bytes()));
         }
         if menu_item(ui, icons::TABLE, "CSV", tr("tabella per Excel", "table for Excel")) {
-            out = save("csv", &|| Ok(export::csv(&d.p, &pl).into_bytes()));
+            out = save("csv", &|| Ok(export::csv(&w).into_bytes()));
         }
         if menu_item(ui, icons::GALLERY, "PNG", tr("foto raddrizzata", "straightened photo"))
             && let Some(e) = rectify::items_extent(&d.p, &pl)
-            && let Some(f) = save_dialog(&d.p.name, "png", "PNG")
+            && let Some(f) = save_dialog(&if d.sheets.len() > 1 { format!("{} - {}", d.info.title, d.p.name) } else { d.info.title.clone() }, "png", "PNG")
         {
             let r = rectify::render(&d.photo.rgb, &d.p, &pl, e, 6000);
             // Il lato in metri serve per mettere in scala l'immagine nel CAD.
@@ -522,6 +734,18 @@ impl App {
             self.result(r);
         }
     }
+}
+
+/// Lavorazioni pronte: si sceglie la quantità giusta, il prezzo resta da scrivere.
+fn presets() -> [(&'static str, Basis, &'static str); 6] {
+    [
+        (tr("Ponteggio", "Scaffolding"), Basis::Gross, tr("lorda", "gross")),
+        (tr("Intonaco", "Render"), Basis::NetReveals, tr("netta + spallette", "net + reveals")),
+        (tr("Pittura", "Paint"), Basis::NetReveals, tr("netta + spallette", "net + reveals")),
+        (tr("Cappotto", "Insulation"), Basis::Net, tr("netta", "net")),
+        (tr("Infissi", "Window frames"), Basis::Openings, tr("area aperture", "openings")),
+        (tr("Altra voce", "Other item"), Basis::Net, tr("netta", "net")),
+    ]
 }
 
 fn kind_icon(k: Kind) -> icons::Icon {

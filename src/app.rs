@@ -14,7 +14,7 @@ use crate::detect;
 use crate::geom::{P, Plane};
 use crate::i18n::{self, tr};
 use crate::icons;
-use crate::project::{self, Kind, Photo, Project, ShapeKind};
+use crate::project::{self, Info, Kind, Photo, Project, ShapeKind};
 use crate::rectify::{self, Rectified};
 use crate::style::{self, card, icon_button, icon_only, menu_item, pal, primary_button, weak};
 
@@ -93,12 +93,10 @@ struct Flat {
     r: Rectified,
 }
 
-struct Doc {
+/// Un prospetto aperto, con la sua storia per «Annulla».
+struct Sheet {
     p: Project,
     photo: Photo,
-    path: Option<PathBuf>,
-    /// Ultima versione salvata su disco.
-    saved: Option<Project>,
     last: Project,
     undo: Vec<Project>,
     redo: Vec<Project>,
@@ -106,9 +104,52 @@ struct Doc {
     flat: Option<Flat>,
 }
 
+/// Il progetto aperto. I campi del prospetto scelto si leggono direttamente: `d.p`, `d.photo`…
+struct Doc {
+    info: Info,
+    sheets: Vec<Sheet>,
+    cur: usize,
+    path: Option<PathBuf>,
+    /// Ultima versione salvata su disco.
+    saved: Option<(Info, Vec<Project>)>,
+}
+
+impl std::ops::Deref for Doc {
+    type Target = Sheet;
+    fn deref(&self) -> &Sheet {
+        &self.sheets[self.cur]
+    }
+}
+impl std::ops::DerefMut for Doc {
+    fn deref_mut(&mut self) -> &mut Sheet {
+        &mut self.sheets[self.cur]
+    }
+}
+
 impl Doc {
     fn dirty(&self) -> bool {
-        self.saved.as_ref() != Some(&self.p)
+        self.saved.as_ref().is_none_or(|(i, l)| *i != self.info || l.len() != self.sheets.len() || l.iter().zip(&self.sheets).any(|(a, b)| *a != b.p))
+    }
+    fn mark_saved(&mut self) {
+        self.saved = Some((self.info.clone(), self.sheets.iter().map(|s| s.p.clone()).collect()));
+    }
+}
+
+/// Copie in fila dell'elemento scelto, mostrate in anteprima sulla foto.
+#[derive(Clone, Copy)]
+struct Repeat {
+    index: usize,
+    nx: u32,
+    dx: f64,
+    left: bool,
+    ny: u32,
+    dy: f64,
+    up: bool,
+}
+
+impl Repeat {
+    fn items(&self, p: &Project, pl: &Plane) -> Vec<project::Item> {
+        p.repeat(pl, self.index, (self.nx, if self.left { -self.dx } else { self.dx }), (self.ny, if self.up { -self.dy } else { self.dy }))
     }
 }
 
@@ -156,6 +197,9 @@ pub struct App {
     search: Option<Search>,
     proposals: Option<Vec<Proposal>>,
     threshold: f64,
+    repeat: Option<Repeat>,
+    /// Si sta chiedendo conferma per eliminare il prospetto.
+    removing: bool,
     page: Option<Page>,
     closing: bool,
     title: String,
@@ -186,6 +230,8 @@ impl App {
             search: None,
             proposals: None,
             threshold: detect::DEFAULT_SCORE,
+            repeat: None,
+            removing: false,
             page: None,
             closing: false,
             title: String::new(),
@@ -231,6 +277,7 @@ impl App {
         self.step = s;
         self.draft.clear();
         self.proposals = None;
+        self.repeat = None;
         self.drag = None;
         self.tool = Tool::Select;
         if s < Step::Items {
@@ -248,7 +295,7 @@ impl App {
         }
     }
 
-    fn set_doc(&mut self, ctx: &egui::Context, p: Project, photo: Photo, path: Option<PathBuf>, saved: bool) {
+    fn sheet(ctx: &egui::Context, p: Project, photo: Photo) -> Sheet {
         let max = ctx.input(|i| i.max_texture_side).min(8192) as u32;
         let (w, h) = photo.rgb.dimensions();
         let small = (w.max(h) > max).then(|| {
@@ -258,13 +305,71 @@ impl App {
         let t = small.as_ref().unwrap_or(&photo.rgb);
         let img = egui::ColorImage::from_rgb([t.width() as usize, t.height() as usize], t.as_raw());
         let tex = ctx.load_texture("foto", img, egui::TextureOptions::LINEAR);
-        self.doc = Some(Doc { last: p.clone(), saved: saved.then(|| p.clone()), p, photo, path, undo: vec![], redo: vec![], tex, flat: None });
+        Sheet { last: p.clone(), p, photo, undo: vec![], redo: vec![], tex, flat: None }
+    }
+
+    fn set_doc(&mut self, ctx: &egui::Context, info: Info, l: Vec<(Project, Photo)>, path: Option<PathBuf>, saved: bool) {
+        let mut d = Doc { info, sheets: l.into_iter().map(|(p, photo)| Self::sheet(ctx, p, photo)).collect(), cur: 0, path, saved: None };
+        if saved {
+            d.mark_saved();
+        }
+        self.doc = Some(d);
+        self.shown();
+    }
+
+    /// È cambiato il prospetto mostrato: riparte da una situazione pulita.
+    fn shown(&mut self) {
         self.views = [FIT; 2];
         self.flat_view = false;
         self.selected = None;
         self.search = None;
         self.proposals = None;
+        self.repeat = None;
+        self.draft.clear();
         self.kind = Kind::Facade;
+    }
+
+    fn show_sheet(&mut self, i: usize) {
+        let Some(d) = &mut self.doc else { return };
+        if i == d.cur || i >= d.sheets.len() {
+            return;
+        }
+        d.cur = i;
+        self.shown();
+        if self.enabled(self.step) { self.go(self.step) } else { self.resume() }
+    }
+
+    /// Aggiunge la foto di un altro lato dell'edificio.
+    fn add_sheet(&mut self, ctx: &egui::Context) {
+        let Some(f) = rfd::FileDialog::new().set_title(tr("Foto di un altro prospetto", "Photo of another elevation")).add_filter(tr("Foto", "Photos"), IMAGES).pick_file() else { return };
+        let photo = match std::fs::read(&f).map_err(|e| e.to_string()).and_then(project::decode) {
+            Ok(p) => p,
+            Err(e) => return self.notify(false, e),
+        };
+        let Some(d) = &mut self.doc else { return };
+        let name = (d.sheets.len() + 1..).map(project::default_sheet).find(|n| d.sheets.iter().all(|s| s.p.name != *n)).unwrap_or_default();
+        let mut p = Project::new(name, &photo);
+        (p.min_opening, p.reveal) = (d.p.min_opening, d.p.reveal);
+        d.sheets.push(Self::sheet(ctx, p, photo));
+        d.cur = d.sheets.len() - 1;
+        self.shown();
+        self.go(Step::Plane);
+    }
+
+    fn remove_sheet(&mut self) {
+        if let Some(d) = &mut self.doc && d.sheets.len() > 1 {
+            d.sheets.remove(d.cur);
+            d.cur = d.cur.min(d.sheets.len() - 1);
+            self.shown();
+            self.resume();
+        }
+    }
+
+    /// I prospetti già misurati, pronti per i totali e per l'esportazione.
+    fn work(&self) -> Option<crate::export::Work<'_>> {
+        let d = self.doc.as_ref()?;
+        let parts = d.sheets.iter().filter(|s| !s.p.items.is_empty()).filter_map(|s| Some(crate::export::Part { p: &s.p, plane: s.p.solve().filter(|p| p.scaled)?, photo: &s.photo })).collect();
+        Some(crate::export::Work { info: &d.info, studio: &self.config.studio, parts })
     }
 
     fn open(&mut self, ctx: &egui::Context, path: &Path) {
@@ -274,9 +379,9 @@ impl App {
         };
         // Lo zip inizia con «PK»: è un progetto, altrimenti è una foto.
         if bytes.starts_with(b"PK") {
-            match Project::load(&bytes) {
-                Ok((p, photo)) => {
-                    self.set_doc(ctx, p, photo, Some(path.into()), true);
+            match project::load(&bytes) {
+                Ok((info, l)) => {
+                    self.set_doc(ctx, info, l, Some(path.into()), true);
                     self.resume();
                 }
                 Err(e) => self.notify(false, e),
@@ -284,8 +389,9 @@ impl App {
         } else {
             match project::decode(bytes) {
                 Ok(photo) => {
-                    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.set_doc(ctx, Project::new(name, &photo), photo, None, false);
+                    let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let p = Project::new(project::default_sheet(1), &photo);
+                    self.set_doc(ctx, Info { title, ..Default::default() }, vec![(p, photo)], None, false);
                     self.go(Step::Plane);
                 }
                 Err(e) => self.notify(false, e),
@@ -300,9 +406,9 @@ impl App {
     }
 
     fn example(&mut self, ctx: &egui::Context) {
-        match Project::load(EXAMPLE) {
-            Ok((p, photo)) => {
-                self.set_doc(ctx, p, photo, None, true);
+        match project::load(EXAMPLE) {
+            Ok((info, l)) => {
+                self.set_doc(ctx, info, l, None, true);
                 self.resume();
             }
             Err(e) => self.notify(false, e),
@@ -346,12 +452,13 @@ impl App {
         let Some(d) = &mut self.doc else { return false };
         let path = match &d.path {
             Some(p) if !ask => Some(p.clone()),
-            _ => save_dialog(&d.p.name, "boxmisura", tr("Progetto BoxMisura", "BoxMisura project")),
+            _ => save_dialog(&d.info.title, "boxmisura", tr("Progetto BoxMisura", "BoxMisura project")),
         };
         let Some(path) = path else { return false };
-        let r = d.p.save(&d.photo.bytes, &path);
+        let l: Vec<(&Project, &[u8])> = d.sheets.iter().map(|s| (&s.p, s.photo.bytes.as_slice())).collect();
+        let r = project::save(&d.info, &l, &path);
         if r.is_ok() {
-            d.saved = Some(d.p.clone());
+            d.mark_saved();
             d.path = Some(path.clone());
         }
         let ok = r.is_ok();
@@ -360,13 +467,14 @@ impl App {
     }
 
     fn undo(&mut self, back: bool) {
-        let Some(d) = &mut self.doc else { return };
+        let Some(d) = self.doc.as_deref_mut() else { return };
         let (from, to) = if back { (&mut d.undo, &mut d.redo) } else { (&mut d.redo, &mut d.undo) };
         if let Some(p) = from.pop() {
             to.push(std::mem::replace(&mut d.p, p));
             d.last = d.p.clone();
             self.selected = None;
             self.proposals = None;
+            self.repeat = None;
             self.draft.clear();
             if !self.enabled(self.step) {
                 self.resume();
@@ -379,7 +487,7 @@ impl App {
         if self.drag.is_some() || ctx.input(|i| i.pointer.any_down()) || ctx.memory(|m| m.focused().is_some()) {
             return;
         }
-        if let Some(d) = &mut self.doc && d.p != d.last {
+        if let Some(d) = self.doc.as_deref_mut() && d.p != d.last {
             d.undo.push(std::mem::replace(&mut d.last, d.p.clone()));
             d.redo.clear();
             if d.undo.len() > 200 {
@@ -461,7 +569,7 @@ impl App {
             && self.draft.pop().is_none() && self.step == Step::Items {
                 self.delete_selected();
             }
-        if esc && self.proposals.take().is_none() {
+        if esc && self.repeat.take().is_none() && self.proposals.take().is_none() {
             if self.draft.is_empty() {
                 self.tool = Tool::Select;
                 self.selected = None;
@@ -469,8 +577,34 @@ impl App {
             self.draft.clear();
         }
         if enter {
-            self.finish_poly();
+            if self.repeat.is_some() { self.apply_repeat() } else { self.finish_poly() }
         }
+    }
+
+    /// Prepara le copie in fila dell'elemento scelto, con il passo degli elementi uguali già disegnati.
+    fn start_repeat(&mut self) {
+        let (Some(index), Some(pl)) = (self.selected, self.plane()) else { return };
+        let Some(d) = &self.doc else { return };
+        let Some((dx, dy)) = d.p.pitch(&pl, index) else { return };
+        let mut q = Repeat { index, nx: 3, dx, left: false, ny: 0, dy, up: false };
+        // Se a destra non c'è posto si parte verso sinistra.
+        if q.items(&d.p, &pl).is_empty() {
+            q.left = true;
+        }
+        self.repeat = Some(q);
+        self.tool = Tool::Select;
+        self.draft.clear();
+    }
+
+    fn apply_repeat(&mut self) {
+        let Some(pl) = self.plane() else { return };
+        let Some(q) = self.repeat.take() else { return };
+        let Some(d) = &mut self.doc else { return };
+        for mut it in q.items(&d.p, &pl) {
+            it.name = d.p.next_name(it.kind, it.shape);
+            d.p.items.push(it);
+        }
+        self.selected = None;
     }
 
     /// Barra in alto: nome del progetto, passi e azioni sempre disponibili.
@@ -672,6 +806,37 @@ impl App {
     }
 }
 
+impl App {
+    fn remove_dialog(&mut self, ctx: &egui::Context) {
+        if !self.removing {
+            return;
+        }
+        let name = self.doc.as_ref().map(|d| d.p.name.clone()).unwrap_or_default();
+        let mut choice = ctx.input(|i| i.key_pressed(egui::Key::Escape)).then_some(false);
+        egui::Modal::new(egui::Id::unique("elimina-prospetto")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(RichText::new(tr("Eliminare il prospetto?", "Delete the elevation?")).size(19.0).strong());
+            ui.add_space(4.0);
+            weak(ui, format!("{name}: {}", tr("la foto e le misure vengono tolte dal progetto e non si possono recuperare con Annulla.", "its photo and measurements leave the project and Undo cannot bring them back.")));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, tr("Elimina", "Delete"), true, 110.0).clicked() {
+                    choice = Some(true);
+                }
+                if ui.button(tr("Annulla", "Cancel")).clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if let Some(c) = choice {
+            self.removing = false;
+            if c {
+                self.remove_sheet();
+            }
+        }
+    }
+}
+
 fn save_dialog(name: &str, ext: &str, label: &str) -> Option<PathBuf> {
     let clean: String = name.chars().map(|c| if c.is_alphanumeric() || " ._-".contains(c) { c } else { '_' }).collect();
     let f = rfd::FileDialog::new().set_file_name(format!("{}.{ext}", clean.trim())).add_filter(label, &[ext]).save_file()?;
@@ -689,11 +854,11 @@ impl eframe::App for App {
         if let Some(f) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()).filter(|p| p.is_file())) {
             self.request(&ctx, Pending::Open(f));
         }
-        if self.pending.is_none() {
+        if self.pending.is_none() && !self.removing {
             self.keys(&ctx);
         }
         let title = match &self.doc {
-            Some(d) => format!("{}{} - BoxMisura", if d.dirty() { "• " } else { "" }, d.p.name),
+            Some(d) => format!("{}{} - BoxMisura", if d.dirty() { "• " } else { "" }, d.info.title),
             None => "BoxMisura".into(),
         };
         if title != self.title {
@@ -736,6 +901,7 @@ impl eframe::App for App {
         }
         self.info_page(&ctx);
         self.unsaved_dialog(&ctx);
+        self.remove_dialog(&ctx);
         self.track_undo(&ctx);
     }
 }
